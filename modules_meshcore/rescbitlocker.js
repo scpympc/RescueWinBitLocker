@@ -5,7 +5,6 @@
  */
 'use strict';
 
-var mesh;
 var obj = {};
 var lastDriveSignature = '';
 var scanInProgress = false;
@@ -13,6 +12,14 @@ var watcherTimer = null;
 
 function isWindows() {
     return (typeof process !== 'undefined' && process.platform === 'win32');
+}
+
+function getMeshAgent() {
+    try {
+        return require('MeshAgent');
+    } catch (ex) {
+        return null;
+    }
 }
 
 function getHostname() {
@@ -23,9 +30,30 @@ function getHostname() {
     }
 }
 
+function sendToServer(payload) {
+    try {
+        var agent = getMeshAgent();
+        if (agent && typeof agent.SendCommand === 'function') {
+            agent.SendCommand(payload);
+            return true;
+        }
+    } catch (ex) { }
+    return false;
+}
+
 function runPowerShell(script, callback) {
+    var done = false;
+    function finish(err, stdout, stderr) {
+        if (done) return;
+        done = true;
+        callback(err, stdout || '', stderr || '');
+    }
+
     try {
         var child_process = require('child_process');
+        var exe = (process.env && process.env.SystemRoot)
+            ? (process.env.SystemRoot + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+            : 'powershell.exe';
         var args = [
             '-NoProfile',
             '-NonInteractive',
@@ -34,11 +62,37 @@ function runPowerShell(script, callback) {
             '-Command',
             script
         ];
-        child_process.execFile('powershell.exe', args, { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }, function (err, stdout, stderr) {
-            callback(err, stdout ? stdout.toString() : '', stderr ? stderr.toString() : '');
+
+        var child = child_process.execFile(exe, args);
+        if (!child || !child.stdout) {
+            finish(new Error('execFile did not return a child process'), '', '');
+            return;
+        }
+
+        var outChunks = '';
+        var errChunks = '';
+
+        var timer = setTimeout(function () {
+            try { if (child.kill) child.kill(); } catch (ex) { }
+            finish(new Error('PowerShell timeout'), outChunks, errChunks);
+        }, 60000);
+
+        child.stdout.on('data', function (chunk) {
+            try { outChunks += chunk.toString(); } catch (ex) { }
+        });
+
+        if (child.stderr) {
+            child.stderr.on('data', function (chunk) {
+                try { errChunks += chunk.toString(); } catch (ex) { }
+            });
+        }
+
+        child.on('exit', function (code) {
+            clearTimeout(timer);
+            finish(code === 0 ? null : new Error('Exit code ' + code), outChunks, errChunks);
         });
     } catch (ex) {
-        callback(ex, '', '');
+        finish(ex, '', '');
     }
 }
 
@@ -47,7 +101,8 @@ function collectAndSendKeys() {
     scanInProgress = true;
 
     // Script PowerShell compatible con Windows 10/11 y Server.
-    // Usa Get-BitLockerVolume y captura todas las claves RecoveryPassword.
+    // 1. Intenta Get-BitLockerVolume para todos los volumenes.
+    // 2. Si algun volumen no devolvio protector, hace fallback con manage-bde -protectors -get.
     var psScript =
         "$ErrorActionPreference = 'SilentlyContinue'; " +
         "$results = @(); " +
@@ -61,6 +116,19 @@ function collectAndSendKeys() {
         "          $prots += [PSCustomObject]@{ " +
         "            id = [string]$p.KeyProtectorId; " +
         "            recoveryPassword = [string]$p.RecoveryPassword " +
+        "          } " +
+        "        } " +
+        "      } " +
+        "    } " +
+        "    if ($prots.Count -eq 0 -and $v.MountPoint) { " +
+        "      $mbOut = manage-bde -protectors -get $v.MountPoint 2>$null; " +
+        "      if ($mbOut) { " +
+        "        $curId = ''; " +
+        "        foreach ($line in $mbOut) { " +
+        "          if ($line -match '(\\{[0-9A-Fa-f\\-]+\\})') { $curId = $matches[1]; } " +
+        "          if ($line -match '([0-9]{6}(?:-[0-9]{6}){7})') { " +
+        "            $prots += [PSCustomObject]@{ id = [string]$curId; recoveryPassword = [string]$matches[1] }; " +
+        "            $curId = ''; " +
         "          } " +
         "        } " +
         "      } " +
@@ -82,12 +150,9 @@ function collectAndSendKeys() {
 
     runPowerShell(psScript, function (err, stdout) {
         scanInProgress = false;
-        if (err && !stdout) return;
-
         var trimmed = (stdout || '').trim();
         if (!trimmed) return;
 
-        // Extraer el JSON en caso de que PowerShell imprima lineas extra
         var startIdx = trimmed.indexOf('[');
         var objIdx = trimmed.indexOf('{');
         var jsonStart = -1;
@@ -98,10 +163,9 @@ function collectAndSendKeys() {
         }
         if (jsonStart < 0) return;
 
-        var jsonText = trimmed.slice(jsonStart);
         var parsed;
         try {
-            parsed = JSON.parse(jsonText);
+            parsed = JSON.parse(trimmed.slice(jsonStart));
         } catch (ex) {
             return;
         }
@@ -109,18 +173,14 @@ function collectAndSendKeys() {
         var volumes = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
         if (volumes.length === 0) return;
 
-        try {
-            if (mesh && typeof mesh.SendCommand === 'function') {
-                mesh.SendCommand({
-                    action: 'plugin',
-                    plugin: 'rescbitlocker',
-                    pluginaction: 'saveKeys',
-                    hostname: getHostname(),
-                    timestamp: new Date().toISOString(),
-                    volumes: volumes
-                });
-            }
-        } catch (ex) { }
+        sendToServer({
+            action: 'plugin',
+            plugin: 'rescbitlocker',
+            pluginaction: 'saveKeys',
+            hostname: getHostname(),
+            timestamp: new Date().toISOString(),
+            volumes: volumes
+        });
     });
 }
 
@@ -146,7 +206,6 @@ function checkForNewDrives() {
             var newDrives = sig.split(',');
             lastDriveSignature = sig;
 
-            // Comprobar si se ha conectado al menos una unidad nueva
             var added = false;
             for (var i = 0; i < newDrives.length; i++) {
                 if (oldDrives.indexOf(newDrives[i]) === -1) {
@@ -163,12 +222,10 @@ function checkForNewDrives() {
 
 function startWatcher() {
     if (!isWindows() || watcherTimer) return;
-    // Comprobar cada 2 minutos si se ha conectado un disco nuevo
     watcherTimer = setInterval(checkForNewDrives, 120000);
 }
 
 obj.consoleaction = function (args, rights, sessionid, parent) {
-    // Mantiene compatibilidad con llamadas desde consola de MeshCentral
     if (args && args._ && args._[0] === 'scan') {
         collectAndSendKeys();
         return 'Escaneo de BitLocker iniciado.';
@@ -189,7 +246,7 @@ function initialize() {
         checkForNewDrives();
         collectAndSendKeys();
         startWatcher();
-    }, 10000);
+    }, 8000);
 }
 
 initialize();

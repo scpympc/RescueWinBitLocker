@@ -1,7 +1,7 @@
 {
     "name": "Rescue Win BitLocker",
     "shortName": "rescbitlocker",
-    "version": "1.1",
+    "version": "1.1.1",
     "author": "scpympc",
     "description": "Guarda automaticamente las claves de recuperacion de BitLocker de los equipos Windows y discos conectados.",
     "meshCentralCompat": ">=1.0.0",

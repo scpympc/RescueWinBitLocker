@@ -92,6 +92,7 @@ module.exports.rescbitlocker = function (parent) {
                 plugin: 'rescbitlocker',
                 pluginaction: 'collectKeys'
             }));
+            logInfo('Escaneo solicitado a ' + getNodeDisplayName(nodeId));
             return true;
         } catch (ex) {
             logInfo('Error enviando comando collectKeys a ' + nodeId + ': ' + ex.message);
