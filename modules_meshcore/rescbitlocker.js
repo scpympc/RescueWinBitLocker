@@ -111,49 +111,103 @@ function collectAndSendKeys() {
     if (!isWindows() || scanInProgress) return;
     scanInProgress = true;
 
-    // Script PowerShell compatible con Windows 10/11 y Server.
-    // 1. Intenta Get-BitLockerVolume para todos los volumenes.
-    // 2. Si algun volumen no devolvio protector, hace fallback con manage-bde -protectors -get.
+    // Script PowerShell compatible con Windows 10/11 (incluido Device Encryption) y Server.
+    // Estrategia en 3 capas para no perder ninguna clave de recuperacion:
+    //   1. Get-BitLockerVolume (cmdlet estandar).
+    //   2. WMI Win32_EncryptableVolume (detecta cifrado de dispositivo Win11 aunque este "Off" o en espera).
+    //   3. manage-bde -protectors -get <unidad> para TODAS las unidades de disco sin clave detectada.
     var psScript =
         "$ErrorActionPreference = 'SilentlyContinue'; " +
-        "$results = @(); " +
+        "$map = @{}; " +
+        "function Ensure-Vol($mp) { " +
+        "  $k = ([string]$mp).Trim().TrimEnd('\\').ToUpper(); " +
+        "  if (-not $k) { return $null }; " +
+        "  if ($k -notmatch ':$') { $k = $k + ':' }; " +
+        "  if (-not $map.ContainsKey($k)) { " +
+        "    $map[$k] = @{ mountPoint = $k; volumeId = $k; volumeType = ''; encryptionMethod = ''; protectionStatus = ''; volumeStatus = ''; protectors = @{} }; " +
+        "  } " +
+        "  return $map[$k]; " +
+        "} " +
+        "function Add-Prot($volObj, $pidVal, $pwdVal) { " +
+        "  if (-not $volObj -or -not $pwdVal) { return }; " +
+        "  $pw = ([string]$pwdVal).Trim(); " +
+        "  if (-not $pw) { return }; " +
+        "  $id = ([string]$pidVal).Trim(); " +
+        "  $key = if ($id) { $id.ToUpper() } else { 'PW:' + $pw }; " +
+        "  $volObj.protectors[$key] = [PSCustomObject]@{ id = $id; recoveryPassword = $pw }; " +
+        "} " +
         "$vols = Get-BitLockerVolume; " +
         "if ($vols) { " +
         "  foreach ($v in $vols) { " +
-        "    $prots = @(); " +
+        "    $obj = Ensure-Vol $v.MountPoint; " +
+        "    if (-not $obj) { continue }; " +
+        "    $obj.volumeType = [string]$v.VolumeType; " +
+        "    $obj.volumeId = ([string]$v.VolumeType) + ':' + $obj.mountPoint; " +
+        "    $obj.encryptionMethod = [string]$v.EncryptionMethod; " +
+        "    $obj.protectionStatus = [string]$v.ProtectionStatus; " +
+        "    $obj.volumeStatus = [string]$v.VolumeStatus; " +
         "    if ($v.KeyProtector) { " +
         "      foreach ($p in $v.KeyProtector) { " +
         "        if ($p.KeyProtectorType -eq 'RecoveryPassword' -and $p.RecoveryPassword) { " +
-        "          $prots += [PSCustomObject]@{ " +
-        "            id = [string]$p.KeyProtectorId; " +
-        "            recoveryPassword = [string]$p.RecoveryPassword " +
-        "          } " +
+        "          Add-Prot $obj $p.KeyProtectorId $p.RecoveryPassword; " +
         "        } " +
         "      } " +
-        "    } " +
-        "    if ($prots.Count -eq 0 -and $v.MountPoint) { " +
-        "      $mbOut = manage-bde -protectors -get $v.MountPoint 2>$null; " +
-        "      if ($mbOut) { " +
-        "        $curId = ''; " +
-        "        foreach ($line in $mbOut) { " +
-        "          if ($line -match '(\\{[0-9A-Fa-f\\-]+\\})') { $curId = $matches[1]; } " +
-        "          if ($line -match '([0-9]{6}(?:-[0-9]{6}){7})') { " +
-        "            $prots += [PSCustomObject]@{ id = [string]$curId; recoveryPassword = [string]$matches[1] }; " +
-        "            $curId = ''; " +
-        "          } " +
-        "        } " +
-        "      } " +
-        "    } " +
-        "    $results += [PSCustomObject]@{ " +
-        "      mountPoint = [string]$v.MountPoint; " +
-        "      volumeId = [string]$v.VolumeType + ':' + [string]$v.MountPoint; " +
-        "      volumeType = [string]$v.VolumeType; " +
-        "      encryptionMethod = [string]$v.EncryptionMethod; " +
-        "      protectionStatus = [string]$v.ProtectionStatus; " +
-        "      volumeStatus = [string]$v.VolumeStatus; " +
-        "      protectors = $prots " +
         "    } " +
         "  } " +
+        "} " +
+        "$wmiVols = Get-CimInstance -Namespace 'root\\cimv2\\Security\\MicrosoftVolumeEncryption' -ClassName 'Win32_EncryptableVolume'; " +
+        "if ($wmiVols) { " +
+        "  foreach ($wv in $wmiVols) { " +
+        "    $obj = Ensure-Vol $wv.DriveLetter; " +
+        "    if (-not $obj) { continue }; " +
+        "    if (-not $obj.protectionStatus) { " +
+        "      if ($wv.ProtectionStatus -eq 1) { $obj.protectionStatus = 'On' } " +
+        "      elseif ($wv.ProtectionStatus -eq 2) { $obj.protectionStatus = 'Unknown' } " +
+        "      else { $obj.protectionStatus = 'Off' } " +
+        "    } " +
+        "    $resProt = Invoke-CimMethod -InputObject $wv -MethodName 'GetKeyProtectors' -Arguments @{ KeyProtectorType = [uint32]3 }; " +
+        "    if ($resProt -and $resProt.VolumeKeyProtectorID) { " +
+        "      foreach ($kid in $resProt.VolumeKeyProtectorID) { " +
+        "        $resPwd = Invoke-CimMethod -InputObject $wv -MethodName 'GetKeyProtectorNumericalPassword' -Arguments @{ VolumeKeyProtectorID = [string]$kid }; " +
+        "        if ($resPwd -and $resPwd.NumericalPassword) { " +
+        "          Add-Prot $obj $kid $resPwd.NumericalPassword; " +
+        "        } " +
+        "      } " +
+        "    } " +
+        "  } " +
+        "} " +
+        "$drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -match '^[A-Za-z]$' } | Select-Object -ExpandProperty Name; " +
+        "foreach ($d in $drives) { " +
+        "  $mp = ($d.ToUpper() + ':'); " +
+        "  $obj = Ensure-Vol $mp; " +
+        "  if ($obj -and $obj.protectors.Count -eq 0) { " +
+        "    $mbOut = manage-bde -protectors -get $mp 2>$null; " +
+        "    if ($mbOut) { " +
+        "      $curId = ''; " +
+        "      foreach ($line in $mbOut) { " +
+        "        if ($line -match '(\\{[0-9A-Fa-f\\-]+\\})') { $curId = $matches[1]; } " +
+        "        if ($line -match '([0-9]{6}(?:-[0-9]{6}){7})') { " +
+        "          Add-Prot $obj $curId $matches[1]; " +
+        "          $curId = ''; " +
+        "        } " +
+        "      } " +
+        "    } " +
+        "  } " +
+        "} " +
+        "$results = @(); " +
+        "foreach ($k in $map.Keys) { " +
+        "  $item = $map[$k]; " +
+        "  $protArr = @(); " +
+        "  foreach ($pk in $item.protectors.Keys) { $protArr += $item.protectors[$pk]; } " +
+        "  $results += [PSCustomObject]@{ " +
+        "    mountPoint = $item.mountPoint; " +
+        "    volumeId = $item.volumeId; " +
+        "    volumeType = $item.volumeType; " +
+        "    encryptionMethod = $item.encryptionMethod; " +
+        "    protectionStatus = $item.protectionStatus; " +
+        "    volumeStatus = $item.volumeStatus; " +
+        "    protectors = $protArr " +
+        "  }; " +
         "} " +
         "$json = @($results) | ConvertTo-Json -Depth 4 -Compress; " +
         "if (-not $json) { $json = '[]' }; " +
