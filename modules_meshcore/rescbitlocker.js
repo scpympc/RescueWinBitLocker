@@ -78,7 +78,7 @@ function runPowerShell(script, callback) {
         var child_process = require('child_process');
         var tmpDir = (os && typeof os.tmpdir === 'function') ? os.tmpdir() : ((process.env && process.env.TEMP) ? process.env.TEMP : 'C:\\Windows\\Temp');
         tempFile = tmpDir + '\\rbl_' + Date.now() + '_' + Math.floor(Math.random() * 100000) + '.ps1';
-        fs.writeFileSync(tempFile, script, 'utf8');
+        fs.writeFileSync(tempFile, script);
 
         var exe = (process.env && process.env.SystemRoot)
             ? (process.env.SystemRoot + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
