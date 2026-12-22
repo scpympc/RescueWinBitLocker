@@ -54,14 +54,32 @@ function sendDebug(message) {
 
 function runPowerShell(script, callback) {
     var done = false;
+    var tempFile = null;
+
+    function cleanupTemp() {
+        if (!tempFile) return;
+        try {
+            var fs = require('fs');
+            if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+        } catch (ex) { }
+        tempFile = null;
+    }
+
     function finish(err, stdout, stderr) {
         if (done) return;
         done = true;
+        cleanupTemp();
         callback(err, stdout || '', stderr || '');
     }
 
     try {
+        var fs = require('fs');
+        var os = require('os');
         var child_process = require('child_process');
+        var tmpDir = (os && typeof os.tmpdir === 'function') ? os.tmpdir() : ((process.env && process.env.TEMP) ? process.env.TEMP : 'C:\\Windows\\Temp');
+        tempFile = tmpDir + '\\rbl_' + Date.now() + '_' + Math.floor(Math.random() * 100000) + '.ps1';
+        fs.writeFileSync(tempFile, script, 'utf8');
+
         var exe = (process.env && process.env.SystemRoot)
             ? (process.env.SystemRoot + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
             : 'powershell.exe';
@@ -70,8 +88,8 @@ function runPowerShell(script, callback) {
             '-NonInteractive',
             '-ExecutionPolicy',
             'Bypass',
-            '-Command',
-            script
+            '-File',
+            tempFile
         ];
 
         var child = child_process.execFile(exe, args);
