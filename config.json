@@ -1,0 +1,22 @@
+{
+    "name": "Rescue Win BitLocker",
+    "shortName": "rescbitlocker",
+    "version": "1.0",
+    "author": "scpympc",
+    "description": "Guarda automaticamente las claves de recuperacion de BitLocker de los equipos Windows y discos conectados.",
+    "meshCentralCompat": ">=1.0.0",
+    "homepage": "https://github.com/scpympc/RescueWinBitLocker",
+    "configUrl": "https://raw.githubusercontent.com/scpympc/RescueWinBitLocker/main/config.json",
+    "downloadUrl": "https://github.com/scpympc/RescueWinBitLocker/archive/main.zip",
+    "changelogUrl": "https://raw.githubusercontent.com/scpympc/RescueWinBitLocker/main/changelog.md",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/scpympc/RescueWinBitLocker.git"
+    },
+    "meshcentral": {
+        "modules": {
+            "rescbitlocker": "rescbitlocker.js"
+        }
+    },
+    "hasAdminPanel": true
+}

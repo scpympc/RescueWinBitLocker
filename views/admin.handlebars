@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Rescue Win BitLocker - Claves guardadas</title>
+    <style>
+        :root {
+            --bg: #f4f6f9;
+            --card: #ffffff;
+            --border: #d9dee5;
+            --text: #1f2937;
+            --muted: #6b7280;
+            --primary: #0b5ed7;
+            --primary-hover: #094db1;
+            --success: #198754;
+            --warning: #b45309;
+            --danger: #dc3545;
+            --row-hover: #f8fafc;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            padding: 20px;
+        }
+        .header {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+        .header h1 {
+            margin: 0;
+            font-size: 22px;
+            font-weight: 600;
+        }
+        .header p {
+            margin: 4px 0 0;
+            font-size: 13px;
+            color: var(--muted);
+        }
+        .toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+        }
+        button, .btn {
+            border: 1px solid var(--border);
+            background: var(--card);
+            color: var(--text);
+            padding: 7px 12px;
+            border-radius: 6px;
+            font-size: 13px;
+            cursor: pointer;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        button:hover, .btn:hover { background: #eef1f5; }
+        .btn-primary {
+            background: var(--primary);
+            border-color: var(--primary);
+            color: #fff;
+        }
+        .btn-primary:hover { background: var(--primary-hover); }
+        .btn-danger {
+            color: var(--danger);
+            border-color: #f1c0c5;
+        }
+        .btn-danger:hover { background: #fdf2f2; }
+        .btn-sm {
+            padding: 4px 8px;
+            font-size: 12px;
+        }
+        .stats {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            gap: 12px;
+            margin-bottom: 16px;
+        }
+        .stat-card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 14px 16px;
+        }
+        .stat-label {
+            font-size: 12px;
+            color: var(--muted);
+            margin-bottom: 4px;
+        }
+        .stat-value {
+            font-size: 22px;
+            font-weight: 600;
+        }
+        .panel {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        .panel-top {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            padding: 12px 14px;
+            border-bottom: 1px solid var(--border);
+            background: #fafbfc;
+        }
+        .search {
+            width: 100%;
+            max-width: 340px;
+            padding: 7px 10px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 13px;
+        }
+        .table-wrap { overflow-x: auto; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+        th, td {
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+            text-align: left;
+            vertical-align: middle;
+        }
+        th {
+            background: #f5f7fa;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        tbody tr:hover { background: var(--row-hover); }
+        .mono {
+            font-family: Consolas, "Courier New", monospace;
+            font-size: 12px;
+        }
+        .badge {
+            display: inline-block;
+            padding: 2px 7px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .badge-ok { background: #e8f5ee; color: var(--success); }
+        .badge-warn { background: #fef3c7; color: var(--warning); }
+        .badge-off { background: #f3f4f6; color: var(--muted); }
+        .key-cell {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+        }
+        .status-msg {
+            padding: 10px 14px;
+            font-size: 13px;
+            color: var(--muted);
+        }
+        .empty {
+            padding: 36px 16px;
+            text-align: center;
+            color: var(--muted);
+            font-size: 14px;
+        }
+        .toast {
+            position: fixed;
+            right: 20px;
+            bottom: 20px;
+            background: #111827;
+            color: #fff;
+            padding: 10px 14px;
+            border-radius: 6px;
+            font-size: 13px;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.2s ease;
+        }
+        .toast.show { opacity: 0.95; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div>
+            <h1>Rescue Win BitLocker</h1>
+            <p>Claves de recuperacion de BitLocker guardadas automaticamente por equipo y unidad.</p>
+        </div>
+        <div class="toolbar">
+            <button id="btnRefresh" class="btn-primary">Actualizar</button>
+            <button id="btnExportJson">Exportar JSON</button>
+            <button id="btnExportCsv">Exportar CSV</button>
+        </div>
+    </div>
+
+    <div class="stats">
+        <div class="stat-card">
+            <div class="stat-label">Equipos registrados</div>
+            <div class="stat-value" id="statNodes">0</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">Discos / volumenes</div>
+            <div class="stat-value" id="statVolumes">0</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">Claves de recuperacion</div>
+            <div class="stat-value" id="statKeys">0</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">Ultima actualizacion</div>
+            <div class="stat-value" style="font-size:15px;" id="statLast">-</div>
+        </div>
+    </div>
+
+    <div class="panel">
+        <div class="panel-top">
+            <input type="text" id="searchInput" class="search" placeholder="Buscar por equipo, unidad, ID o clave..." />
+            <span id="countLabel" style="font-size:12px;color:#6b7280;">0 registros</span>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Equipo</th>
+                        <th>Unidad</th>
+                        <th>Proteccion</th>
+                        <th>Estado disco</th>
+                        <th>ID de protector</th>
+                        <th>Clave de recuperacion</th>
+                        <th>Ultima comprobacion</th>
+                        <th>Acciones</th>
+                    </tr>
+                </thead>
+                <tbody id="keysBody">
+                    <tr><td colspan="8" class="status-msg">Cargando claves...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div id="toast" class="toast"></div>
+
+    <script>
+        (function () {
+            var allEntries = [];
+            var revealed = {};
+
+            function esc(str) {
+                return String(str === null || str === undefined ? '' : str)
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
+
+            function apiUrl(params) {
+                var sep = window.location.href.indexOf('?') >= 0 ? '&' : '?';
+                var base = window.location.pathname;
+                var query = [];
+                var existing = new URLSearchParams(window.location.search);
+                existing.delete('action');
+                existing.delete('nodeid');
+                existing.delete('volumekey');
+                existing.delete('protectorid');
+                existing.delete('format');
+                for (var k in params) {
+                    if (Object.prototype.hasOwnProperty.call(params, k)) {
+                        existing.set(k, params[k]);
+                    }
+                }
+                return base + '?' + existing.toString();
+            }
+
+            function showToast(msg) {
+                var t = document.getElementById('toast');
+                t.textContent = msg;
+                t.classList.add('show');
+                setTimeout(function () { t.classList.remove('show'); }, 2400);
+            }
+
+            function formatDate(iso) {
+                if (!iso) return '-';
+                try {
+                    return new Date(iso).toLocaleString();
+                } catch (ex) {
+                    return iso;
+                }
+            }
+
+            function updateStats(entries) {
+                var nodes = {};
+                var vols = {};
+                var keysCount = 0;
+                var latest = '';
+
+                for (var i = 0; i < entries.length; i++) {
+                    var e = entries[i];
+                    nodes[e.nodeId] = true;
+                    vols[e.nodeId + '|' + e.volumeKey] = true;
+                    if (e.recoveryPassword) keysCount++;
+                    if (e.lastSeen && e.lastSeen > latest) latest = e.lastSeen;
+                }
+
+                document.getElementById('statNodes').textContent = Object.keys(nodes).length;
+                document.getElementById('statVolumes').textContent = Object.keys(vols).length;
+                document.getElementById('statKeys').textContent = keysCount;
+                document.getElementById('statLast').textContent = latest ? formatDate(latest) : '-';
+            }
+
+            function maskKey(key) {
+                if (!key) return '';
+                if (key.length <= 12) return '******-******';
+                return key.slice(0, 6) + '-******-******-******-' + key.slice(-6);
+            }
+
+            function renderTable() {
+                var q = (document.getElementById('searchInput').value || '').toLowerCase().trim();
+                var filtered = [];
+                for (var i = 0; i < allEntries.length; i++) {
+                    var e = allEntries[i];
+                    if (!q) {
+                        filtered.push(e);
+                        continue;
+                    }
+                    var hay = [
+                        e.nodeName, e.hostname, e.nodeId, e.mountPoint,
+                        e.volumeId, e.protectorId, e.recoveryPassword, e.protectionStatus
+                    ].join(' ').toLowerCase();
+                    if (hay.indexOf(q) >= 0) filtered.push(e);
+                }
+
+                document.getElementById('countLabel').textContent = filtered.length + ' registro(s)';
+                var tbody = document.getElementById('keysBody');
+
+                if (filtered.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="8" class="empty">No se encontraron claves de BitLocker.</td></tr>';
+                    return;
+                }
+
+                var html = '';
+                for (var j = 0; j < filtered.length; j++) {
+                    var r = filtered[j];
+                    var rowId = r.nodeId + '|' + r.volumeKey + '|' + (r.protectorId || '');
+                    var isShown = Boolean(revealed[rowId]);
+                    var protBadge = (String(r.protectionStatus).toLowerCase() === 'on')
+                        ? '<span class="badge badge-ok">Protegido</span>'
+                        : '<span class="badge badge-warn">' + esc(r.protectionStatus || 'Desconocido') + '</span>';
+                    var connBadge = r.connected
+                        ? '<span class="badge badge-ok">Conectado</span>'
+                        : '<span class="badge badge-off">Desconectado</span>';
+
+                    var keyHtml = '<span style="color:#6b7280;">Sin clave de recuperacion</span>';
+                    if (r.recoveryPassword) {
+                        keyHtml =
+                            '<div class="key-cell">' +
+                            '<span class="mono">' + esc(isShown ? r.recoveryPassword : maskKey(r.recoveryPassword)) + '</span>' +
+                            '<button class="btn-sm" data-toggle="' + esc(rowId) + '">' + (isShown ? 'Ocultar' : 'Mostrar') + '</button>' +
+                            '<button class="btn-sm" data-copy="' + esc(r.recoveryPassword) + '">Copiar</button>' +
+                            '</div>';
+                    }
+
+                    var actionsHtml =
+                        '<div style="display:flex;gap:6px;white-space:nowrap;">' +
+                        (r.online ? '<button class="btn-sm" data-scan="' + esc(r.nodeId) + '">Re-escanear</button>' : '<span class="badge badge-off">Offline</span>') +
+                        '<button class="btn-sm btn-danger" data-del-node="' + esc(r.nodeId) + '" data-del-vol="' + esc(r.volumeKey) + '" data-del-prot="' + esc(r.protectorId || '') + '">Eliminar</button>' +
+                        '</div>';
+
+                    html += '<tr>' +
+                        '<td><strong>' + esc(r.nodeName) + '</strong>' + (r.hostname && r.hostname !== r.nodeName ? '<div style="font-size:11px;color:#6b7280;">' + esc(r.hostname) + '</div>' : '') + '</td>' +
+                        '<td><strong>' + esc(r.mountPoint) + '</strong>' + (r.encryptionMethod ? '<div style="font-size:11px;color:#6b7280;">' + esc(r.encryptionMethod) + '</div>' : '') + '</td>' +
+                        '<td>' + protBadge + '</td>' +
+                        '<td>' + connBadge + '</td>' +
+                        '<td class="mono">' + esc(r.protectorId || '-') + '</td>' +
+                        '<td>' + keyHtml + '</td>' +
+                        '<td>' + esc(formatDate(r.lastSeen)) + '</td>' +
+                        '<td>' + actionsHtml + '</td>' +
+                        '</tr>';
+                }
+
+                tbody.innerHTML = html;
+
+                var toggles = tbody.querySelectorAll('[data-toggle]');
+                for (var t = 0; t < toggles.length; t++) {
+                    toggles[t].onclick = function () {
+                        var id = this.getAttribute('data-toggle');
+                        revealed[id] = !revealed[id];
+                        renderTable();
+                    };
+                }
+
+                var copies = tbody.querySelectorAll('[data-copy]');
+                for (var c = 0; c < copies.length; c++) {
+                    copies[c].onclick = function () {
+                        var val = this.getAttribute('data-copy');
+                        if (navigator.clipboard && navigator.clipboard.writeText) {
+                            navigator.clipboard.writeText(val).then(function () {
+                                showToast('Clave copiada al portapapeles.');
+                            });
+                        } else {
+                            var ta = document.createElement('textarea');
+                            ta.value = val;
+                            document.body.appendChild(ta);
+                            ta.select();
+                            document.execCommand('copy');
+                            document.body.removeChild(ta);
+                            showToast('Clave copiada al portapapeles.');
+                        }
+                    };
+                }
+
+                var scans = tbody.querySelectorAll('[data-scan]');
+                for (var s = 0; s < scans.length; s++) {
+                    scans[s].onclick = function () {
+                        var nodeId = this.getAttribute('data-scan');
+                        fetch(apiUrl({ action: 'scan', nodeid: nodeId }))
+                            .then(function (res) { return res.json(); })
+                            .then(function (data) {
+                                showToast(data.ok ? 'Escaneo solicitado al equipo.' : 'No se pudo contactar con el equipo.');
+                                if (data.ok) setTimeout(loadData, 5000);
+                            })
+                            .catch(function () { showToast('Error solicitando el escaneo.'); });
+                    };
+                }
+
+                var dels = tbody.querySelectorAll('[data-del-node]');
+                for (var d = 0; d < dels.length; d++) {
+                    dels[d].onclick = function () {
+                        if (!confirm('¿Seguro que deseas eliminar este registro de clave BitLocker?')) return;
+                        var nodeId = this.getAttribute('data-del-node');
+                        var volKey = this.getAttribute('data-del-vol');
+                        var protId = this.getAttribute('data-del-prot');
+                        fetch(apiUrl({ action: 'delete', nodeid: nodeId, volumekey: volKey, protectorid: protId }))
+                            .then(function (res) { return res.json(); })
+                            .then(function (data) {
+                                showToast(data.ok ? 'Registro eliminado.' : 'No se pudo eliminar el registro.');
+                                loadData();
+                            })
+                            .catch(function () { showToast('Error eliminando el registro.'); });
+                    };
+                }
+            }
+
+            function loadData() {
+                fetch(apiUrl({ action: 'list' }))
+                    .then(function (res) { return res.json(); })
+                    .then(function (data) {
+                        allEntries = (data && Array.isArray(data.entries)) ? data.entries : [];
+                        updateStats(allEntries);
+                        renderTable();
+                    })
+                    .catch(function () {
+                        document.getElementById('keysBody').innerHTML =
+                            '<tr><td colspan="8" class="empty">Error al cargar las claves desde el servidor.</td></tr>';
+                    });
+            }
+
+            document.getElementById('btnRefresh').onclick = loadData;
+            document.getElementById('searchInput').oninput = renderTable;
+            document.getElementById('btnExportJson').onclick = function () {
+                window.location.href = apiUrl({ action: 'export', format: 'json' });
+            };
+            document.getElementById('btnExportCsv').onclick = function () {
+                window.location.href = apiUrl({ action: 'export', format: 'csv' });
+            };
+
+            loadData();
+        })();
+    </script>
+</body>
+</html>

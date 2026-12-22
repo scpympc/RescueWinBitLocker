@@ -1,0 +1,633 @@
+/**
+ * @description MeshCentral Plugin: Rescue Win BitLocker
+ * @author scpympc
+ * @version 1.0
+ */
+'use strict';
+
+module.exports.rescbitlocker = function (parent) {
+    var fs = require('fs');
+    var path = require('path');
+
+    var obj = {};
+    obj.parent = parent;
+    obj.meshServer = parent.parent;
+    obj.VIEWS = path.join(__dirname, 'views') + path.sep;
+    obj.exports = [
+        'onDeviceRefreshEnd',
+        'goPageStart'
+    ];
+
+    var dataDir = (obj.meshServer && obj.meshServer.datapath) ? obj.meshServer.datapath : __dirname;
+    var dbFile = path.join(dataDir, 'rescbitlocker_keys.json');
+    var keyStore = {};
+
+    function logInfo(msg) {
+        try {
+            if (obj.meshServer && typeof obj.meshServer.debug === 'function') {
+                obj.meshServer.debug('rescbitlocker', msg);
+            } else {
+                console.log('[rescbitlocker] ' + msg);
+            }
+        } catch (ex) { }
+    }
+
+    function loadStore() {
+        try {
+            if (fs.existsSync(dbFile)) {
+                var raw = fs.readFileSync(dbFile, 'utf8');
+                var parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') {
+                    keyStore = parsed;
+                }
+            }
+        } catch (ex) {
+            logInfo('Error cargando almacen de claves: ' + ex.message);
+            keyStore = {};
+        }
+    }
+
+    function saveStore() {
+        try {
+            var tmpFile = dbFile + '.tmp';
+            fs.writeFileSync(tmpFile, JSON.stringify(keyStore, null, 2), 'utf8');
+            fs.renameSync(tmpFile, dbFile);
+        } catch (ex) {
+            logInfo('Error guardando almacen de claves: ' + ex.message);
+        }
+    }
+
+    function getOnlineAgent(nodeId) {
+        try {
+            if (obj.meshServer && obj.meshServer.webserver && obj.meshServer.webserver.wsagents) {
+                return obj.meshServer.webserver.wsagents[nodeId] || null;
+            }
+        } catch (ex) { }
+        return null;
+    }
+
+    function getNodeDisplayName(nodeId) {
+        try {
+            var agent = getOnlineAgent(nodeId);
+            if (agent && agent.dbNodeName) return agent.dbNodeName;
+            if (keyStore[nodeId] && keyStore[nodeId].hostname) return keyStore[nodeId].hostname;
+        } catch (ex) { }
+        return nodeId;
+    }
+
+    function isSiteAdmin(user) {
+        if (!user) return false;
+        if (typeof user.siteadmin === 'number') {
+            return (user.siteadmin !== 0);
+        }
+        return Boolean(user.siteadmin);
+    }
+
+    function requestAgentScan(nodeId) {
+        var agent = getOnlineAgent(nodeId);
+        if (!agent) return false;
+        try {
+            agent.send(JSON.stringify({
+                action: 'plugin',
+                plugin: 'rescbitlocker',
+                pluginaction: 'collectKeys'
+            }));
+            return true;
+        } catch (ex) {
+            logInfo('Error enviando comando collectKeys a ' + nodeId + ': ' + ex.message);
+            return false;
+        }
+    }
+
+    function sanitizeString(value, maxLen) {
+        if (value === null || value === undefined) return '';
+        var str = String(value).trim();
+        if (maxLen && str.length > maxLen) {
+            str = str.slice(0, maxLen);
+        }
+        return str;
+    }
+
+    function mergeVolumesForNode(nodeId, payload) {
+        if (!nodeId || !payload) return { added: 0, updated: 0 };
+
+        var nowIso = new Date().toISOString();
+        var volumes = Array.isArray(payload.volumes) ? payload.volumes : [];
+        var hostname = sanitizeString(payload.hostname, 255);
+        var agent = getOnlineAgent(nodeId);
+        var nodeName = (agent && agent.dbNodeName) ? sanitizeString(agent.dbNodeName, 255) : hostname;
+        var domain = (agent && agent.domain && agent.domain.id) ? sanitizeString(agent.domain.id, 128) : '';
+
+        if (!keyStore[nodeId]) {
+            keyStore[nodeId] = {
+                nodeId: nodeId,
+                nodeName: nodeName || hostname || nodeId,
+                hostname: hostname || nodeName || '',
+                domain: domain,
+                firstSeen: nowIso,
+                lastSeen: nowIso,
+                volumes: {}
+            };
+        }
+
+        var record = keyStore[nodeId];
+        record.lastSeen = nowIso;
+        if (nodeName) record.nodeName = nodeName;
+        if (hostname) record.hostname = hostname;
+        if (domain) record.domain = domain;
+        if (!record.volumes || typeof record.volumes !== 'object') {
+            record.volumes = {};
+        }
+
+        // Marcar todos los volumenes conocidos como desconectados temporalmente
+        var existingKeys = Object.keys(record.volumes);
+        for (var i = 0; i < existingKeys.length; i++) {
+            record.volumes[existingKeys[i]].connected = false;
+        }
+
+        var added = 0;
+        var updated = 0;
+
+        for (var v = 0; v < volumes.length; v++) {
+            var vol = volumes[v];
+            if (!vol || typeof vol !== 'object') continue;
+
+            var mountPoint = sanitizeString(vol.mountPoint || vol.MountPoint, 64);
+            var volumeId = sanitizeString(vol.volumeId || vol.VolumeId, 128);
+            var volKey = volumeId || mountPoint;
+            if (!volKey) continue;
+
+            var protectors = Array.isArray(vol.protectors) ? vol.protectors : [];
+            if (!record.volumes[volKey]) {
+                record.volumes[volKey] = {
+                    volumeKey: volKey,
+                    mountPoint: mountPoint,
+                    volumeId: volumeId,
+                    volumeType: sanitizeString(vol.volumeType || vol.VolumeType, 64),
+                    encryptionMethod: sanitizeString(vol.encryptionMethod || vol.EncryptionMethod, 64),
+                    protectionStatus: sanitizeString(vol.protectionStatus || vol.ProtectionStatus, 64),
+                    volumeStatus: sanitizeString(vol.volumeStatus || vol.VolumeStatus, 64),
+                    connected: true,
+                    firstSeen: nowIso,
+                    lastSeen: nowIso,
+                    protectors: {}
+                };
+            }
+
+            var targetVol = record.volumes[volKey];
+            targetVol.mountPoint = mountPoint || targetVol.mountPoint;
+            targetVol.volumeId = volumeId || targetVol.volumeId;
+            targetVol.volumeType = sanitizeString(vol.volumeType || vol.VolumeType, 64) || targetVol.volumeType;
+            targetVol.encryptionMethod = sanitizeString(vol.encryptionMethod || vol.EncryptionMethod, 64) || targetVol.encryptionMethod;
+            targetVol.protectionStatus = sanitizeString(vol.protectionStatus || vol.ProtectionStatus, 64) || targetVol.protectionStatus;
+            targetVol.volumeStatus = sanitizeString(vol.volumeStatus || vol.VolumeStatus, 64) || targetVol.volumeStatus;
+            targetVol.connected = true;
+            targetVol.lastSeen = nowIso;
+            if (!targetVol.protectors || typeof targetVol.protectors !== 'object') {
+                targetVol.protectors = {};
+            }
+
+            for (var p = 0; p < protectors.length; p++) {
+                var prot = protectors[p];
+                if (!prot || typeof prot !== 'object') continue;
+                var protId = sanitizeString(prot.id || prot.KeyProtectorId, 128);
+                var recoveryPassword = sanitizeString(prot.recoveryPassword || prot.RecoveryPassword, 128);
+                if (!recoveryPassword) continue;
+                if (!protId) protId = 'RP-' + recoveryPassword.slice(0, 8);
+
+                if (!targetVol.protectors[protId]) {
+                    targetVol.protectors[protId] = {
+                        id: protId,
+                        recoveryPassword: recoveryPassword,
+                        firstSeen: nowIso,
+                        lastSeen: nowIso
+                    };
+                    added++;
+                } else {
+                    targetVol.protectors[protId].recoveryPassword = recoveryPassword;
+                    targetVol.protectors[protId].lastSeen = nowIso;
+                    updated++;
+                }
+            }
+        }
+
+        saveStore();
+        return { added: added, updated: updated };
+    }
+
+    function buildFlatEntries(filterNodeId) {
+        var entries = [];
+        var nodeIds = Object.keys(keyStore);
+        for (var i = 0; i < nodeIds.length; i++) {
+            var nId = nodeIds[i];
+            if (filterNodeId && nId !== filterNodeId) continue;
+
+            var rec = keyStore[nId];
+            if (!rec) continue;
+            var online = Boolean(getOnlineAgent(nId));
+            var volumes = rec.volumes || {};
+            var volKeys = Object.keys(volumes);
+
+            for (var j = 0; j < volKeys.length; j++) {
+                var vol = volumes[volKeys[j]];
+                if (!vol) continue;
+                var protectors = vol.protectors || {};
+                var protIds = Object.keys(protectors);
+
+                if (protIds.length === 0) {
+                    entries.push({
+                        nodeId: nId,
+                        nodeName: rec.nodeName || rec.hostname || nId,
+                        hostname: rec.hostname || '',
+                        domain: rec.domain || '',
+                        online: online,
+                        volumeKey: vol.volumeKey || volKeys[j],
+                        mountPoint: vol.mountPoint || '-',
+                        volumeId: vol.volumeId || '',
+                        volumeType: vol.volumeType || '',
+                        encryptionMethod: vol.encryptionMethod || '',
+                        protectionStatus: vol.protectionStatus || '',
+                        volumeStatus: vol.volumeStatus || '',
+                        connected: Boolean(vol.connected),
+                        protectorId: '',
+                        recoveryPassword: '',
+                        firstSeen: vol.firstSeen || rec.firstSeen || '',
+                        lastSeen: vol.lastSeen || rec.lastSeen || ''
+                    });
+                } else {
+                    for (var k = 0; k < protIds.length; k++) {
+                        var prot = protectors[protIds[k]];
+                        entries.push({
+                            nodeId: nId,
+                            nodeName: rec.nodeName || rec.hostname || nId,
+                            hostname: rec.hostname || '',
+                            domain: rec.domain || '',
+                            online: online,
+                            volumeKey: vol.volumeKey || volKeys[j],
+                            mountPoint: vol.mountPoint || '-',
+                            volumeId: vol.volumeId || '',
+                            volumeType: vol.volumeType || '',
+                            encryptionMethod: vol.encryptionMethod || '',
+                            protectionStatus: vol.protectionStatus || '',
+                            volumeStatus: vol.volumeStatus || '',
+                            connected: Boolean(vol.connected),
+                            protectorId: prot.id || protIds[k],
+                            recoveryPassword: prot.recoveryPassword || '',
+                            firstSeen: prot.firstSeen || vol.firstSeen || '',
+                            lastSeen: prot.lastSeen || vol.lastSeen || ''
+                        });
+                    }
+                }
+            }
+        }
+        return entries;
+    }
+
+    function escapeCsv(val) {
+        var str = (val === null || val === undefined) ? '' : String(val);
+        if (str.indexOf('"') >= 0 || str.indexOf(',') >= 0 || str.indexOf('\n') >= 0 || str.indexOf('\r') >= 0) {
+            return '"' + str.replace(/"/g, '""') + '"';
+        }
+        return str;
+    }
+
+    function deleteEntry(nodeId, volumeKey, protectorId) {
+        if (!nodeId || !keyStore[nodeId]) return false;
+        var rec = keyStore[nodeId];
+
+        if (!volumeKey) {
+            delete keyStore[nodeId];
+            saveStore();
+            return true;
+        }
+
+        if (!rec.volumes || !rec.volumes[volumeKey]) return false;
+
+        if (!protectorId) {
+            delete rec.volumes[volumeKey];
+        } else {
+            if (!rec.volumes[volumeKey].protectors || !rec.volumes[volumeKey].protectors[protectorId]) {
+                return false;
+            }
+            delete rec.volumes[volumeKey].protectors[protectorId];
+            if (Object.keys(rec.volumes[volumeKey].protectors).length === 0) {
+                delete rec.volumes[volumeKey];
+            }
+        }
+
+        if (Object.keys(rec.volumes).length === 0) {
+            delete keyStore[nodeId];
+        }
+
+        saveStore();
+        return true;
+    }
+
+    // Hook: se ejecuta al iniciar el servidor MeshCentral
+    obj.server_startup = function () {
+        loadStore();
+        logInfo('Plugin Rescue Win BitLocker iniciado. Almacen: ' + dbFile);
+    };
+
+    // Hook: se ejecuta cuando un agente termina de conectarse y su core esta estable
+    obj.hook_agentCoreIsStable = function (myparent, node) {
+        try {
+            var nodeId = (node && node.nodeid) ? node.nodeid : ((myparent && myparent.dbNodeKey) ? myparent.dbNodeKey : null);
+            var osDesc = ((node && node.osdesc) ? node.osdesc : ((myparent && myparent.osdesc) ? myparent.osdesc : '')).toLowerCase();
+            if (!nodeId) return;
+
+            // Solo solicitar claves a equipos Windows
+            if (osDesc && osDesc.indexOf('windows') === -1) return;
+
+            setTimeout(function () {
+                requestAgentScan(nodeId);
+            }, 3000);
+        } catch (ex) {
+            logInfo('Error en hook_agentCoreIsStable: ' + ex.message);
+        }
+    };
+
+    // Manejador de comandos enviados desde el agente (modules_meshcore) o desde la interfaz web
+    obj.serveraction = function (command, myparent, grandparent) {
+        try {
+            if (!command || !command.pluginaction) return;
+
+            // 1. Respuesta del agente con las claves de BitLocker
+            if (command.pluginaction === 'saveKeys') {
+                var agentNodeId = (myparent && myparent.dbNodeKey) ? myparent.dbNodeKey : null;
+                if (!agentNodeId) return;
+                var stats = mergeVolumesForNode(agentNodeId, command);
+                logInfo('Claves procesadas para ' + getNodeDisplayName(agentNodeId) + ' (nuevas: ' + stats.added + ', actualizadas: ' + stats.updated + ')');
+                return;
+            }
+
+            // 2. Comandos desde la sesion web del usuario (pestaña del dispositivo)
+            var user = myparent && myparent.user ? myparent.user : null;
+            if (!user) return;
+
+            if (command.pluginaction === 'getKeys') {
+                var reqNodeId = command.nodeid ? sanitizeString(command.nodeid, 255) : null;
+                if (!reqNodeId && !isSiteAdmin(user)) {
+                    myparent.ws.send(JSON.stringify({
+                        action: 'plugin',
+                        plugin: 'rescbitlocker',
+                        pluginaction: 'keysData',
+                        error: 'Permisos insuficientes.',
+                        entries: []
+                    }));
+                    return;
+                }
+                myparent.ws.send(JSON.stringify({
+                    action: 'plugin',
+                    plugin: 'rescbitlocker',
+                    pluginaction: 'keysData',
+                    nodeid: reqNodeId,
+                    entries: buildFlatEntries(reqNodeId)
+                }));
+                return;
+            }
+
+            if (command.pluginaction === 'requestScan') {
+                var scanNodeId = command.nodeid ? sanitizeString(command.nodeid, 255) : null;
+                var ok = scanNodeId ? requestAgentScan(scanNodeId) : false;
+                myparent.ws.send(JSON.stringify({
+                    action: 'plugin',
+                    plugin: 'rescbitlocker',
+                    pluginaction: 'scanStatus',
+                    nodeid: scanNodeId,
+                    ok: ok
+                }));
+                return;
+            }
+
+            if (command.pluginaction === 'deleteKey') {
+                if (!isSiteAdmin(user)) return;
+                var deleted = deleteEntry(
+                    sanitizeString(command.nodeid, 255),
+                    sanitizeString(command.volumekey, 128),
+                    sanitizeString(command.protectorid, 128)
+                );
+                myparent.ws.send(JSON.stringify({
+                    action: 'plugin',
+                    plugin: 'rescbitlocker',
+                    pluginaction: 'deleteStatus',
+                    ok: deleted
+                }));
+                return;
+            }
+        } catch (ex) {
+            logInfo('Error en serveraction: ' + ex.message);
+        }
+    };
+
+    // Panel de administracion accesible desde "Mi Servidor -> Plugins"
+    obj.handleAdminReq = function (req, res, user) {
+        if (!isSiteAdmin(user)) {
+            res.status(403).send('Acceso denegado. Se requieren permisos de administrador.');
+            return;
+        }
+
+        var action = req.query && req.query.action ? String(req.query.action) : '';
+
+        if (action === 'list') {
+            var nodeFilter = req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : null;
+            var entries = buildFlatEntries(nodeFilter);
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.send(JSON.stringify({ ok: true, entries: entries, totalNodes: Object.keys(keyStore).length }));
+            return;
+        }
+
+        if (action === 'scan') {
+            var targetNodeId = req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : '';
+            var scanOk = targetNodeId ? requestAgentScan(targetNodeId) : false;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.send(JSON.stringify({ ok: scanOk, nodeid: targetNodeId }));
+            return;
+        }
+
+        if (action === 'delete') {
+            var delOk = deleteEntry(
+                req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : '',
+                req.query.volumekey ? sanitizeString(req.query.volumekey, 128) : '',
+                req.query.protectorid ? sanitizeString(req.query.protectorid, 128) : ''
+            );
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.send(JSON.stringify({ ok: delOk }));
+            return;
+        }
+
+        if (action === 'export') {
+            var fmt = req.query.format === 'csv' ? 'csv' : 'json';
+            var exportEntries = buildFlatEntries(null);
+            if (fmt === 'csv') {
+                var headers = ['Equipo', 'Hostname', 'NodeID', 'Unidad', 'VolumeID', 'EstadoProteccion', 'MetodoCifrado', 'Conectado', 'IDProtector', 'ClaveRecuperacion', 'PrimeraVez', 'UltimaVez'];
+                var lines = [headers.join(',')];
+                for (var i = 0; i < exportEntries.length; i++) {
+                    var e = exportEntries[i];
+                    lines.push([
+                        escapeCsv(e.nodeName),
+                        escapeCsv(e.hostname),
+                        escapeCsv(e.nodeId),
+                        escapeCsv(e.mountPoint),
+                        escapeCsv(e.volumeId),
+                        escapeCsv(e.protectionStatus),
+                        escapeCsv(e.encryptionMethod),
+                        escapeCsv(e.connected ? 'Si' : 'No'),
+                        escapeCsv(e.protectorId),
+                        escapeCsv(e.recoveryPassword),
+                        escapeCsv(e.firstSeen),
+                        escapeCsv(e.lastSeen)
+                    ].join(','));
+                }
+                res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+                res.setHeader('Content-Disposition', 'attachment; filename="bitlocker_keys.csv"');
+                res.send(lines.join('\r\n'));
+            } else {
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                res.setHeader('Content-Disposition', 'attachment; filename="bitlocker_keys.json"');
+                res.send(JSON.stringify(exportEntries, null, 2));
+            }
+            return;
+        }
+
+        // Renderizar la vista principal del panel de plugins
+        res.render(obj.VIEWS + 'admin', {
+            pluginName: 'Rescue Win BitLocker',
+            shortName: 'rescbitlocker'
+        });
+    };
+
+    // --- Hooks de interfaz web (se exportan al navegador) ---
+    obj.goPageStart = function (pageId, event) {
+        // Sin cambios necesarios al navegar entre paginas globales
+    };
+
+    obj.onDeviceRefreshEnd = function () {
+        if (typeof currentNode === 'undefined' || !currentNode) return;
+        var osDesc = (currentNode.osdesc || '').toLowerCase();
+        if (osDesc.indexOf('windows') === -1) return;
+        if (typeof pluginHandler === 'undefined' || !pluginHandler.registerPluginTab) return;
+
+        pluginHandler.registerPluginTab({
+            tabTitle: 'BitLocker',
+            tabId: 'pluginRescBitLocker',
+            show: true
+        });
+
+        var container = document.getElementById('pluginRescBitLocker');
+        if (!container) return;
+
+        container.innerHTML =
+            '<div style="padding:12px;font-family:Segoe UI,Arial,sans-serif;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
+            '<h3 style="margin:0;">Claves de BitLocker</h3>' +
+            '<button id="rblScanBtn" style="padding:6px 12px;cursor:pointer;">Escanear ahora</button>' +
+            '</div>' +
+            '<div id="rblDeviceStatus" style="font-size:12px;color:#666;margin-bottom:8px;">Cargando claves guardadas...</div>' +
+            '<div id="rblDeviceTable"></div>' +
+            '</div>';
+
+        var scanBtn = document.getElementById('rblScanBtn');
+        var statusEl = document.getElementById('rblDeviceStatus');
+        var tableEl = document.getElementById('rblDeviceTable');
+        var targetNodeId = currentNode._id;
+
+        function esc(str) {
+            return String(str === null || str === undefined ? '' : str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function renderDeviceEntries(entries) {
+            if (!entries || entries.length === 0) {
+                statusEl.textContent = 'No hay claves de BitLocker registradas para este equipo.';
+                tableEl.innerHTML = '';
+                return;
+            }
+            statusEl.textContent = entries.length + ' registro(s) encontrado(s).';
+            var html = '<table style="width:100%;border-collapse:collapse;font-size:13px;">' +
+                '<thead><tr style="background:#f0f2f5;text-align:left;">' +
+                '<th style="padding:8px;border:1px solid #ddd;">Unidad</th>' +
+                '<th style="padding:8px;border:1px solid #ddd;">Estado</th>' +
+                '<th style="padding:8px;border:1px solid #ddd;">ID de protector</th>' +
+                '<th style="padding:8px;border:1px solid #ddd;">Clave de recuperacion</th>' +
+                '<th style="padding:8px;border:1px solid #ddd;">Ultima vez</th>' +
+                '</tr></thead><tbody>';
+
+            for (var i = 0; i < entries.length; i++) {
+                var e = entries[i];
+                html += '<tr>' +
+                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.mountPoint) + (e.connected ? '' : ' <small>(desconectado)</small>') + '</td>' +
+                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.protectionStatus || '-') + '</td>' +
+                    '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + esc(e.protectorId || '-') + '</td>' +
+                    '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + esc(e.recoveryPassword || 'Sin clave de recuperacion') + '</td>' +
+                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.lastSeen ? new Date(e.lastSeen).toLocaleString() : '-') + '</td>' +
+                    '</tr>';
+            }
+            html += '</tbody></table>';
+            tableEl.innerHTML = html;
+        }
+
+        function loadDeviceKeys() {
+            if (typeof meshserver === 'undefined' || !meshserver.send) return;
+            meshserver.send({
+                action: 'plugin',
+                plugin: 'rescbitlocker',
+                pluginaction: 'getKeys',
+                nodeid: targetNodeId
+            });
+        }
+
+        if (scanBtn) {
+            scanBtn.onclick = function () {
+                statusEl.textContent = 'Solicitando escaneo al equipo...';
+                if (typeof meshserver !== 'undefined' && meshserver.send) {
+                    meshserver.send({
+                        action: 'plugin',
+                        plugin: 'rescbitlocker',
+                        pluginaction: 'requestScan',
+                        nodeid: targetNodeId
+                    });
+                }
+                setTimeout(loadDeviceKeys, 5000);
+            };
+        }
+
+        // Registrar listener unico para respuestas del plugin
+        if (!window._rblHooked && typeof meshserver !== 'undefined') {
+            window._rblHooked = true;
+            var origProcess = meshserver.onmessage;
+            if (typeof origProcess === 'function') {
+                meshserver.onmessage = function (message) {
+                    try {
+                        var data = typeof message.data === 'string' ? JSON.parse(message.data) : message;
+                        if (data && data.action === 'plugin' && data.plugin === 'rescbitlocker') {
+                            if (data.pluginaction === 'keysData' && typeof window._rblRenderCallback === 'function') {
+                                window._rblRenderCallback(data.entries || []);
+                            } else if (data.pluginaction === 'scanStatus' && typeof window._rblStatusCallback === 'function') {
+                                window._rblStatusCallback(data.ok ? 'Escaneo solicitado. Actualizando en unos segundos...' : 'No se pudo contactar con el equipo (offline).');
+                            }
+                        }
+                    } catch (ex) { }
+                    return origProcess.apply(this, arguments);
+                };
+            }
+        }
+
+        window._rblRenderCallback = renderDeviceEntries;
+        window._rblStatusCallback = function (msg) {
+            var el = document.getElementById('rblDeviceStatus');
+            if (el) el.textContent = msg;
+        };
+
+        loadDeviceKeys();
+    };
+
+    // Cargar datos si el plugin se recarga en caliente
+    loadStore();
+
+    return obj;
+};
