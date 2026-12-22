@@ -108,14 +108,21 @@ module.exports.rescbitlocker = function (parent) {
         return str;
     }
 
-    function mergeVolumesForNode(nodeId, payload) {
+    function mergeVolumesForNode(nodeId, payload, agentObj) {
         if (!nodeId || !payload) return { added: 0, updated: 0 };
 
         var nowIso = new Date().toISOString();
         var volumes = Array.isArray(payload.volumes) ? payload.volumes : [];
         var hostname = sanitizeString(payload.hostname, 255);
-        var agent = getOnlineAgent(nodeId);
-        var nodeName = (agent && agent.dbNodeName) ? sanitizeString(agent.dbNodeName, 255) : hostname;
+        var agent = agentObj || getOnlineAgent(nodeId);
+        var nodeName = '';
+        if (agent && agent.dbNodeName) {
+            nodeName = sanitizeString(agent.dbNodeName, 255);
+        } else if (agent && agent.name) {
+            nodeName = sanitizeString(agent.name, 255);
+        } else {
+            nodeName = hostname;
+        }
         var domain = (agent && agent.domain && agent.domain.id) ? sanitizeString(agent.domain.id, 128) : '';
 
         if (!keyStore[nodeId]) {
@@ -356,7 +363,7 @@ module.exports.rescbitlocker = function (parent) {
             if (command.pluginaction === 'saveKeys') {
                 var agentNodeId = (myparent && myparent.dbNodeKey) ? myparent.dbNodeKey : null;
                 if (!agentNodeId) return;
-                var stats = mergeVolumesForNode(agentNodeId, command);
+                var stats = mergeVolumesForNode(agentNodeId, command, myparent);
                 logInfo('Claves procesadas para ' + getNodeDisplayName(agentNodeId) + ' (nuevas: ' + stats.added + ', actualizadas: ' + stats.updated + ')');
                 return;
             }
@@ -519,18 +526,23 @@ module.exports.rescbitlocker = function (parent) {
 
         container.innerHTML =
             '<div style="padding:12px;font-family:Segoe UI,Arial,sans-serif;">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">' +
             '<h3 style="margin:0;">Claves de BitLocker</h3>' +
+            '<div style="display:flex;gap:8px;">' +
+            '<button id="rblRefreshBtn" style="padding:6px 12px;cursor:pointer;">Actualizar</button>' +
             '<button id="rblScanBtn" style="padding:6px 12px;cursor:pointer;">Escanear ahora</button>' +
+            '</div>' +
             '</div>' +
             '<div id="rblDeviceStatus" style="font-size:12px;color:#666;margin-bottom:8px;">Cargando claves guardadas...</div>' +
             '<div id="rblDeviceTable"></div>' +
             '</div>';
 
+        var refreshBtn = document.getElementById('rblRefreshBtn');
         var scanBtn = document.getElementById('rblScanBtn');
         var statusEl = document.getElementById('rblDeviceStatus');
         var tableEl = document.getElementById('rblDeviceTable');
         var targetNodeId = currentNode._id;
+        var baseUrl = 'pluginadmin.ashx?pin=rescbitlocker';
 
         function esc(str) {
             return String(str === null || str === undefined ? '' : str)
@@ -572,56 +584,59 @@ module.exports.rescbitlocker = function (parent) {
         }
 
         function loadDeviceKeys() {
-            if (typeof meshserver === 'undefined' || !meshserver.send) return;
-            meshserver.send({
-                action: 'plugin',
-                plugin: 'rescbitlocker',
-                pluginaction: 'getKeys',
-                nodeid: targetNodeId
-            });
+            var url = baseUrl + '&action=list&nodeid=' + encodeURIComponent(targetNodeId);
+            fetch(url, { credentials: 'same-origin' })
+                .then(function (res) {
+                    if (res.status === 403) {
+                        throw new Error('Acceso denegado. Se requieren permisos de administrador.');
+                    }
+                    if (!res.ok) {
+                        throw new Error('Error HTTP ' + res.status + ' al cargar las claves.');
+                    }
+                    return res.json();
+                })
+                .then(function (data) {
+                    renderDeviceEntries((data && Array.isArray(data.entries)) ? data.entries : []);
+                })
+                .catch(function (err) {
+                    statusEl.textContent = err && err.message ? err.message : 'Error al cargar las claves guardadas.';
+                });
+        }
+
+        if (refreshBtn) {
+            refreshBtn.onclick = function () {
+                statusEl.textContent = 'Actualizando claves guardadas...';
+                loadDeviceKeys();
+            };
         }
 
         if (scanBtn) {
             scanBtn.onclick = function () {
                 statusEl.textContent = 'Solicitando escaneo al equipo...';
-                if (typeof meshserver !== 'undefined' && meshserver.send) {
-                    meshserver.send({
-                        action: 'plugin',
-                        plugin: 'rescbitlocker',
-                        pluginaction: 'requestScan',
-                        nodeid: targetNodeId
+                var url = baseUrl + '&action=scan&nodeid=' + encodeURIComponent(targetNodeId);
+                fetch(url, { credentials: 'same-origin' })
+                    .then(function (res) {
+                        if (res.status === 403) {
+                            throw new Error('Acceso denegado. Se requieren permisos de administrador.');
+                        }
+                        if (!res.ok) {
+                            throw new Error('Error HTTP ' + res.status + ' al solicitar el escaneo.');
+                        }
+                        return res.json();
+                    })
+                    .then(function (data) {
+                        if (data && data.ok) {
+                            statusEl.textContent = 'Escaneo solicitado. Actualizando resultados en unos segundos...';
+                            setTimeout(loadDeviceKeys, 5000);
+                        } else {
+                            statusEl.textContent = 'No se pudo contactar con el equipo (offline o agente no conectado).';
+                        }
+                    })
+                    .catch(function (err) {
+                        statusEl.textContent = err && err.message ? err.message : 'Error al solicitar el escaneo.';
                     });
-                }
-                setTimeout(loadDeviceKeys, 5000);
             };
         }
-
-        // Registrar listener unico para respuestas del plugin
-        if (!window._rblHooked && typeof meshserver !== 'undefined') {
-            window._rblHooked = true;
-            var origProcess = meshserver.onmessage;
-            if (typeof origProcess === 'function') {
-                meshserver.onmessage = function (message) {
-                    try {
-                        var data = typeof message.data === 'string' ? JSON.parse(message.data) : message;
-                        if (data && data.action === 'plugin' && data.plugin === 'rescbitlocker') {
-                            if (data.pluginaction === 'keysData' && typeof window._rblRenderCallback === 'function') {
-                                window._rblRenderCallback(data.entries || []);
-                            } else if (data.pluginaction === 'scanStatus' && typeof window._rblStatusCallback === 'function') {
-                                window._rblStatusCallback(data.ok ? 'Escaneo solicitado. Actualizando en unos segundos...' : 'No se pudo contactar con el equipo (offline).');
-                            }
-                        }
-                    } catch (ex) { }
-                    return origProcess.apply(this, arguments);
-                };
-            }
-        }
-
-        window._rblRenderCallback = renderDeviceEntries;
-        window._rblStatusCallback = function (msg) {
-            var el = document.getElementById('rblDeviceStatus');
-            if (el) el.textContent = msg;
-        };
 
         loadDeviceKeys();
     };
