@@ -194,6 +194,36 @@ function collectAndSendKeys() {
         "    } " +
         "  } " +
         "} " +
+        "foreach ($k in @($map.Keys)) { " +
+        "  $item = $map[$k]; " +
+        "  $vs = [string]$item.volumeStatus; " +
+        "  if ($item.protectors.Count -eq 0 -and $vs -match '(?i)encrypt' -and $vs -notmatch '(?i)decrypt' -and $item.mountPoint -match '^[A-Z]:$') { " +
+        "    $mbAdd = manage-bde -protectors -add $item.mountPoint -RecoveryPassword 2>$null; " +
+        "    if ($mbAdd) { " +
+        "      $curId = ''; " +
+        "      foreach ($line in $mbAdd) { " +
+        "        if ($line -match '(\\{[0-9A-Fa-f\\-]+\\})') { $curId = $matches[1]; } " +
+        "        if ($line -match '([0-9]{6}(?:-[0-9]{6}){7})') { " +
+        "          Add-Prot $item $curId $matches[1]; " +
+        "          $curId = ''; " +
+        "        } " +
+        "      } " +
+        "    } " +
+        "    if ($item.protectors.Count -eq 0) { " +
+        "      $mbGet = manage-bde -protectors -get $item.mountPoint 2>$null; " +
+        "      if ($mbGet) { " +
+        "        $curId = ''; " +
+        "        foreach ($line in $mbGet) { " +
+        "          if ($line -match '(\\{[0-9A-Fa-f\\-]+\\})') { $curId = $matches[1]; } " +
+        "          if ($line -match '([0-9]{6}(?:-[0-9]{6}){7})') { " +
+        "            Add-Prot $item $curId $matches[1]; " +
+        "            $curId = ''; " +
+        "          } " +
+        "        } " +
+        "      } " +
+        "    } " +
+        "  } " +
+        "} " +
         "$results = @(); " +
         "foreach ($k in $map.Keys) { " +
         "  $item = $map[$k]; " +
@@ -334,6 +364,10 @@ obj.consoleaction = function (args, rights, sessionid, parent) {
     if (cmd === 'scan' || cmd === 'collectKeys') {
         collectAndSendKeys();
         return 'Escaneo de BitLocker iniciado.';
+    }
+    if (cmd === 'createRecoveryKey' && args && args.mountPoint) {
+        createRecoveryKey(args.mountPoint);
+        return 'Creacion de clave de recuperacion iniciada.';
     }
     return '';
 };
