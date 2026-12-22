@@ -254,6 +254,32 @@ function collectAndSendKeys() {
     });
 }
 
+function createRecoveryKey(mountPoint) {
+    if (!isWindows()) return;
+    var mp = String(mountPoint || '').trim().toUpperCase().replace(/\\+$/, '');
+    if (!/^[A-Z]:$/.test(mp)) {
+        sendDebug('Unidad invalida para generar clave de recuperacion: ' + mp);
+        return;
+    }
+
+    var psCreate =
+        "$ErrorActionPreference = 'Stop'; " +
+        "try { " +
+        "  Add-BitLockerKeyProtector -MountPoint '" + mp + "' -RecoveryPasswordProtector | Out-Null; " +
+        "  Write-Output 'OK:Add-BitLockerKeyProtector'; " +
+        "} catch { " +
+        "  $out = manage-bde -protectors -add '" + mp + "' -RecoveryPassword 2>&1; " +
+        "  if ($LASTEXITCODE -eq 0) { Write-Output 'OK:manage-bde'; } " +
+        "  else { Write-Output ('ERR:' + ($out -join ' ')); } " +
+        "}";
+
+    runPowerShell(psCreate, function (err, stdout, stderr) {
+        var msg = ((stdout || '') + ' ' + (stderr || '')).trim();
+        sendDebug('Generacion de clave en ' + mp + ': ' + (msg || (err ? err.message : 'completado')));
+        setTimeout(collectAndSendKeys, 1500);
+    });
+}
+
 function checkForNewDrives() {
     if (!isWindows() || scanInProgress) return;
 
@@ -316,6 +342,8 @@ obj.serveraction = function (command, myparent, grandparent) {
     if (!command || command.plugin !== 'rescbitlocker') return;
     if (command.pluginaction === 'collectKeys' || command.pluginaction === 'scan') {
         collectAndSendKeys();
+    } else if (command.pluginaction === 'createRecoveryKey' && command.mountPoint) {
+        createRecoveryKey(command.mountPoint);
     }
 };
 

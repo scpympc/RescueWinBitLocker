@@ -367,10 +367,14 @@
                             '<button class="btn-sm" data-toggle="' + esc(rowId) + '">' + (isShown ? 'Ocultar' : 'Mostrar') + '</button>' +
                             '<button class="btn-sm" data-copy="' + esc(r.recoveryPassword) + '">Copiar</button>' +
                             '</div>';
+                    } else if (String(r.volumeStatus || '').toLowerCase().indexOf('encrypt') >= 0) {
+                        keyHtml = '<span class="badge badge-warn">Cifrado sin clave</span>';
                     }
 
+                    var canCreate = (!r.recoveryPassword && r.online && /^[A-Za-z]:$/.test(r.mountPoint || ''));
                     var actionsHtml =
                         '<div style="display:flex;gap:6px;white-space:nowrap;">' +
+                        (canCreate ? '<button class="btn-sm btn-primary" data-create-node="' + esc(r.nodeId) + '" data-create-mp="' + esc(r.mountPoint) + '">Generar clave</button>' : '') +
                         (r.online ? '<button class="btn-sm" data-scan="' + esc(r.nodeId) + '">Re-escanear</button>' : '<span class="badge badge-off">Offline</span>') +
                         '<button class="btn-sm btn-danger" data-del-node="' + esc(r.nodeId) + '" data-del-vol="' + esc(r.volumeKey) + '" data-del-prot="' + esc(r.protectorId || '') + '">Eliminar</button>' +
                         '</div>';
@@ -429,6 +433,22 @@
                                 if (data.ok) setTimeout(loadData, 5000);
                             })
                             .catch(function () { showToast('Error solicitando el escaneo.'); });
+                    };
+                }
+
+                var creates = tbody.querySelectorAll('[data-create-node]');
+                for (var cr = 0; cr < creates.length; cr++) {
+                    creates[cr].onclick = function () {
+                        var nodeId = this.getAttribute('data-create-node');
+                        var mp = this.getAttribute('data-create-mp');
+                        if (!confirm('¿Generar una nueva clave de recuperacion de BitLocker en ' + mp + '?')) return;
+                        fetch(apiUrl({ action: 'createkey', nodeid: nodeId, mountpoint: mp }))
+                            .then(function (res) { return res.json(); })
+                            .then(function (data) {
+                                showToast(data.ok ? ('Creacion de clave solicitada en ' + mp + '.') : 'No se pudo crear la clave en el equipo.');
+                                if (data.ok) setTimeout(loadData, 6000);
+                            })
+                            .catch(function () { showToast('Error solicitando la creacion de la clave.'); });
                     };
                 }
 

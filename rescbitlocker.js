@@ -22,6 +22,8 @@ module.exports.rescbitlocker = function (parent) {
     var dbFile = path.join(dataDir, 'rescbitlocker_keys.json');
     var keyStore = {};
     var nodeDiag = {};
+    var autoCreateAttempts = {};
+    var AUTO_CREATE_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutos por equipo+unidad
 
     function logInfo(msg) {
         try {
@@ -97,6 +99,25 @@ module.exports.rescbitlocker = function (parent) {
             return true;
         } catch (ex) {
             logInfo('Error enviando comando collectKeys a ' + nodeId + ': ' + ex.message);
+            return false;
+        }
+    }
+
+    function requestCreateRecoveryKey(nodeId, mountPoint) {
+        var agent = getOnlineAgent(nodeId);
+        var mp = sanitizeString(mountPoint, 8).toUpperCase().replace(/\\+$/, '');
+        if (!agent || !/^[A-Z]:$/.test(mp)) return false;
+        try {
+            agent.send(JSON.stringify({
+                action: 'plugin',
+                plugin: 'rescbitlocker',
+                pluginaction: 'createRecoveryKey',
+                mountPoint: mp
+            }));
+            logInfo('Creacion de clave de recuperacion solicitada en ' + mp + ' para ' + getNodeDisplayName(nodeId));
+            return true;
+        } catch (ex) {
+            logInfo('Error enviando createRecoveryKey a ' + nodeId + ': ' + ex.message);
             return false;
         }
     }
@@ -244,6 +265,9 @@ module.exports.rescbitlocker = function (parent) {
                 var protIds = Object.keys(protectors);
 
                 if (protIds.length === 0) {
+                    // Omitir volumenes totalmente descifrados sin claves historicas
+                    var vs = String(vol.volumeStatus || '').toLowerCase();
+                    if (vs === 'fullydecrypted' || vs === 'decryptioninprogress') continue;
                     entries.push({
                         nodeId: nId,
                         nodeName: rec.nodeName || rec.hostname || nId,
@@ -365,13 +389,45 @@ module.exports.rescbitlocker = function (parent) {
             if (command.pluginaction === 'saveKeys') {
                 var agentNodeId = (myparent && myparent.dbNodeKey) ? myparent.dbNodeKey : null;
                 if (!agentNodeId) return;
+                var vols = Array.isArray(command.volumes) ? command.volumes : [];
                 var stats = mergeVolumesForNode(agentNodeId, command, myparent);
                 nodeDiag[agentNodeId] = {
                     lastResponse: new Date().toISOString(),
-                    volumeCount: Array.isArray(command.volumes) ? command.volumes.length : 0,
-                    message: 'Ultima respuesta recibida (' + (Array.isArray(command.volumes) ? command.volumes.length : 0) + ' volumenes).'
+                    volumeCount: vols.length,
+                    message: 'Ultima respuesta recibida (' + vols.length + ' volumenes).'
                 };
                 logInfo('Claves procesadas para ' + getNodeDisplayName(agentNodeId) + ' (nuevas: ' + stats.added + ', actualizadas: ' + stats.updated + ')');
+
+                // Auto-generar clave de recuperacion solo si el volumen esta cifrado y no tiene protector RecoveryPassword
+                var nowTs = Date.now();
+                for (var vi = 0; vi < vols.length; vi++) {
+                    var v = vols[vi];
+                    if (!v || typeof v !== 'object') continue;
+                    var vStatus = String(v.volumeStatus || v.VolumeStatus || '').toLowerCase();
+                    var isEncrypted = (vStatus.indexOf('encrypt') >= 0 && vStatus.indexOf('decrypt') === -1);
+                    if (!isEncrypted) continue;
+
+                    var prots = Array.isArray(v.protectors) ? v.protectors : [];
+                    var hasRecovery = false;
+                    for (var pi = 0; pi < prots.length; pi++) {
+                        if (prots[pi] && (prots[pi].recoveryPassword || prots[pi].RecoveryPassword)) {
+                            hasRecovery = true;
+                            break;
+                        }
+                    }
+                    if (hasRecovery) continue;
+
+                    var mp = sanitizeString(v.mountPoint || v.MountPoint, 8).toUpperCase().replace(/\\+$/, '');
+                    if (!/^[A-Z]:$/.test(mp)) continue;
+
+                    var attemptKey = agentNodeId + '|' + mp;
+                    var lastAttempt = autoCreateAttempts[attemptKey] || 0;
+                    if (nowTs - lastAttempt < AUTO_CREATE_COOLDOWN_MS) continue;
+
+                    autoCreateAttempts[attemptKey] = nowTs;
+                    logInfo('Volumen cifrado sin clave detectado (' + mp + ') en ' + getNodeDisplayName(agentNodeId) + '. Generando clave de recuperacion automaticamente...');
+                    requestCreateRecoveryKey(agentNodeId, mp);
+                }
                 return;
             }
 
@@ -474,6 +530,15 @@ module.exports.rescbitlocker = function (parent) {
             var scanOk = targetNodeId ? requestAgentScan(targetNodeId) : false;
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.send(JSON.stringify({ ok: scanOk, nodeid: targetNodeId }));
+            return;
+        }
+
+        if (action === 'createkey') {
+            var keyNodeId = req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : '';
+            var keyMp = req.query.mountpoint ? sanitizeString(req.query.mountpoint, 8) : '';
+            var createOk = (keyNodeId && keyMp) ? requestCreateRecoveryKey(keyNodeId, keyMp) : false;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.send(JSON.stringify({ ok: createOk, nodeid: keyNodeId, mountpoint: keyMp }));
             return;
         }
 
@@ -600,16 +665,49 @@ module.exports.rescbitlocker = function (parent) {
 
             for (var i = 0; i < entries.length; i++) {
                 var e = entries[i];
+                var keyCell = '';
+                if (e.recoveryPassword) {
+                    keyCell = esc(e.recoveryPassword);
+                } else {
+                    var isEnc = String(e.volumeStatus || '').toLowerCase().indexOf('encrypt') >= 0;
+                    keyCell = (isEnc ? '<strong>Cifrado sin clave de recuperacion</strong>' : 'Sin clave de recuperacion');
+                    if (e.online && /^[A-Za-z]:$/.test(e.mountPoint || '')) {
+                        keyCell += ' <button class="rblCreateKeyBtn" data-mp="' + esc(e.mountPoint) + '" style="margin-left:8px;padding:3px 8px;cursor:pointer;">Generar clave</button>';
+                    }
+                }
                 html += '<tr>' +
                     '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.mountPoint) + (e.connected ? '' : ' <small>(desconectado)</small>') + '</td>' +
-                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.protectionStatus || '-') + '</td>' +
+                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.protectionStatus || '-') + (e.volumeStatus ? ' <small>(' + esc(e.volumeStatus) + ')</small>' : '') + '</td>' +
                     '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + esc(e.protectorId || '-') + '</td>' +
-                    '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + esc(e.recoveryPassword || 'Sin clave de recuperacion') + '</td>' +
+                    '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + keyCell + '</td>' +
                     '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.lastSeen ? new Date(e.lastSeen).toLocaleString() : '-') + '</td>' +
                     '</tr>';
             }
             html += '</tbody></table>';
             tableEl.innerHTML = html;
+
+            var createBtns = tableEl.querySelectorAll('.rblCreateKeyBtn');
+            for (var b = 0; b < createBtns.length; b++) {
+                createBtns[b].onclick = function () {
+                    var mp = this.getAttribute('data-mp');
+                    if (!confirm('¿Generar una nueva clave de recuperacion de BitLocker en ' + mp + '?')) return;
+                    statusEl.textContent = 'Solicitando creacion de clave en ' + mp + '...';
+                    var url = baseUrl + '&action=createkey&nodeid=' + encodeURIComponent(targetNodeId) + '&mountpoint=' + encodeURIComponent(mp);
+                    fetch(url, { credentials: 'same-origin' })
+                        .then(function (res) { return res.json(); })
+                        .then(function (data) {
+                            if (data && data.ok) {
+                                statusEl.textContent = 'Creacion de clave solicitada en ' + mp + '. Actualizando en unos segundos...';
+                                setTimeout(loadDeviceKeys, 6000);
+                            } else {
+                                statusEl.textContent = 'No se pudo solicitar la creacion de la clave (equipo offline o unidad invalida).';
+                            }
+                        })
+                        .catch(function () {
+                            statusEl.textContent = 'Error al solicitar la creacion de la clave.';
+                        });
+                };
+            }
         }
 
         function loadDeviceKeys() {
