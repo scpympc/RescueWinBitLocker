@@ -21,6 +21,7 @@ module.exports.rescbitlocker = function (parent) {
     var dataDir = (obj.meshServer && obj.meshServer.datapath) ? obj.meshServer.datapath : __dirname;
     var dbFile = path.join(dataDir, 'rescbitlocker_keys.json');
     var keyStore = {};
+    var nodeDiag = {};
 
     function logInfo(msg) {
         try {
@@ -365,7 +366,25 @@ module.exports.rescbitlocker = function (parent) {
                 var agentNodeId = (myparent && myparent.dbNodeKey) ? myparent.dbNodeKey : null;
                 if (!agentNodeId) return;
                 var stats = mergeVolumesForNode(agentNodeId, command, myparent);
+                nodeDiag[agentNodeId] = {
+                    lastResponse: new Date().toISOString(),
+                    volumeCount: Array.isArray(command.volumes) ? command.volumes.length : 0,
+                    message: 'Ultima respuesta recibida (' + (Array.isArray(command.volumes) ? command.volumes.length : 0) + ' volumenes).'
+                };
                 logInfo('Claves procesadas para ' + getNodeDisplayName(agentNodeId) + ' (nuevas: ' + stats.added + ', actualizadas: ' + stats.updated + ')');
+                return;
+            }
+
+            if (command.pluginaction === 'debugLog') {
+                var dbgNodeId = (myparent && myparent.dbNodeKey) ? myparent.dbNodeKey : null;
+                if (dbgNodeId) {
+                    nodeDiag[dbgNodeId] = {
+                        lastResponse: new Date().toISOString(),
+                        volumeCount: 0,
+                        message: sanitizeString(command.message, 400)
+                    };
+                    logInfo('Diagnostico [' + getNodeDisplayName(dbgNodeId) + ']: ' + sanitizeString(command.message, 400));
+                }
                 return;
             }
 
@@ -441,7 +460,12 @@ module.exports.rescbitlocker = function (parent) {
             var nodeFilter = req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : null;
             var entries = buildFlatEntries(nodeFilter);
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
-            res.send(JSON.stringify({ ok: true, entries: entries, totalNodes: Object.keys(keyStore).length }));
+            res.send(JSON.stringify({
+                ok: true,
+                entries: entries,
+                totalNodes: Object.keys(keyStore).length,
+                diag: nodeFilter ? (nodeDiag[nodeFilter] || null) : null
+            }));
             return;
         }
 
@@ -554,9 +578,13 @@ module.exports.rescbitlocker = function (parent) {
                 .replace(/'/g, '&#39;');
         }
 
-        function renderDeviceEntries(entries) {
+        function renderDeviceEntries(entries, diag) {
             if (!entries || entries.length === 0) {
-                statusEl.textContent = 'No hay claves de BitLocker registradas para este equipo.';
+                if (diag && diag.message) {
+                    statusEl.textContent = 'Sin claves registradas. Agente: ' + diag.message;
+                } else {
+                    statusEl.textContent = 'No hay claves registradas y el servidor aun no ha recibido respuesta del agente. Reinicia MeshCentral y reconecta el equipo.';
+                }
                 tableEl.innerHTML = '';
                 return;
             }
@@ -597,7 +625,7 @@ module.exports.rescbitlocker = function (parent) {
                     return res.json();
                 })
                 .then(function (data) {
-                    renderDeviceEntries((data && Array.isArray(data.entries)) ? data.entries : []);
+                    renderDeviceEntries((data && Array.isArray(data.entries)) ? data.entries : [], data ? data.diag : null);
                 })
                 .catch(function (err) {
                     statusEl.textContent = err && err.message ? err.message : 'Error al cargar las claves guardadas.';

@@ -41,6 +41,17 @@ function sendToServer(payload) {
     return false;
 }
 
+function sendDebug(message) {
+    sendToServer({
+        action: 'plugin',
+        plugin: 'rescbitlocker',
+        pluginaction: 'debugLog',
+        hostname: getHostname(),
+        timestamp: new Date().toISOString(),
+        message: String(message || '')
+    });
+}
+
 function runPowerShell(script, callback) {
     var done = false;
     function finish(err, stdout, stderr) {
@@ -148,10 +159,13 @@ function collectAndSendKeys() {
         "if (-not $json) { $json = '[]' }; " +
         "Write-Output $json";
 
-    runPowerShell(psScript, function (err, stdout) {
+    runPowerShell(psScript, function (err, stdout, stderr) {
         scanInProgress = false;
         var trimmed = (stdout || '').trim();
-        if (!trimmed) return;
+        if (!trimmed) {
+            sendDebug('Salida vacia de PowerShell. Error: ' + (err ? err.message : 'ninguno') + ' Stderr: ' + (stderr || '').slice(0, 300));
+            return;
+        }
 
         var startIdx = trimmed.indexOf('[');
         var objIdx = trimmed.indexOf('{');
@@ -161,18 +175,20 @@ function collectAndSendKeys() {
         } else {
             jsonStart = Math.max(startIdx, objIdx);
         }
-        if (jsonStart < 0) return;
+        if (jsonStart < 0) {
+            sendDebug('No se encontro JSON en salida de PowerShell: ' + trimmed.slice(0, 300));
+            return;
+        }
 
         var parsed;
         try {
             parsed = JSON.parse(trimmed.slice(jsonStart));
         } catch (ex) {
+            sendDebug('Error parseando JSON de BitLocker: ' + ex.message);
             return;
         }
 
         var volumes = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
-        if (volumes.length === 0) return;
-
         sendToServer({
             action: 'plugin',
             plugin: 'rescbitlocker',
@@ -226,7 +242,16 @@ function startWatcher() {
 }
 
 obj.consoleaction = function (args, rights, sessionid, parent) {
-    if (args && args._ && args._[0] === 'scan') {
+    var cmd = '';
+    if (typeof args === 'string') {
+        cmd = args;
+    } else if (args && args._ && args._.length > 0) {
+        cmd = String(args._[0]);
+    } else if (args && args.pluginaction) {
+        cmd = String(args.pluginaction);
+    }
+
+    if (cmd === 'scan' || cmd === 'collectKeys') {
         collectAndSendKeys();
         return 'Escaneo de BitLocker iniciado.';
     }
@@ -235,7 +260,7 @@ obj.consoleaction = function (args, rights, sessionid, parent) {
 
 obj.serveraction = function (command, myparent, grandparent) {
     if (!command || command.plugin !== 'rescbitlocker') return;
-    if (command.pluginaction === 'collectKeys') {
+    if (command.pluginaction === 'collectKeys' || command.pluginaction === 'scan') {
         collectAndSendKeys();
     }
 };
