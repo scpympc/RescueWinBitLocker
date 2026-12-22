@@ -24,13 +24,13 @@ module.exports.rescbitlocker = function (parent) {
     var nodeDiag = {};
     var autoCreateAttempts = {};
     var AUTO_CREATE_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutos por equipo+unidad
+    var PLUGIN_VERSION = '1.2.4';
 
     function logInfo(msg) {
         try {
+            console.log('[rescbitlocker] ' + msg);
             if (obj.meshServer && typeof obj.meshServer.debug === 'function') {
                 obj.meshServer.debug('rescbitlocker', msg);
-            } else {
-                console.log('[rescbitlocker] ' + msg);
             }
         } catch (ex) { }
     }
@@ -505,16 +505,17 @@ module.exports.rescbitlocker = function (parent) {
 
     // Panel de administracion accesible desde "Mi Servidor -> Plugins"
     obj.handleAdminReq = function (req, res, user) {
+        var action = req.query && req.query.action ? String(req.query.action) : '';
         if (!isSiteAdmin(user)) {
+            logInfo('handleAdminReq DENEGADO (403) action=' + action + ' user=' + (user ? (user._id || user.name || 'desconocido') : 'null'));
             res.status(403).send('Acceso denegado. Se requieren permisos de administrador.');
             return;
         }
 
-        var action = req.query && req.query.action ? String(req.query.action) : '';
-
         if (action === 'list') {
             var nodeFilter = req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : null;
             var entries = buildFlatEntries(nodeFilter);
+            logInfo('handleAdminReq list nodeid=' + (nodeFilter || 'ALL') + ' entries=' + entries.length);
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.send(JSON.stringify({
                 ok: true,
@@ -528,6 +529,7 @@ module.exports.rescbitlocker = function (parent) {
         if (action === 'scan') {
             var targetNodeId = req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : '';
             var scanOk = targetNodeId ? requestAgentScan(targetNodeId) : false;
+            logInfo('handleAdminReq scan nodeid=' + (targetNodeId || '-') + ' ok=' + scanOk);
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.send(JSON.stringify({ ok: scanOk, nodeid: targetNodeId }));
             return;
@@ -537,6 +539,7 @@ module.exports.rescbitlocker = function (parent) {
             var keyNodeId = req.query.nodeid ? sanitizeString(req.query.nodeid, 255) : '';
             var keyMp = req.query.mountpoint ? sanitizeString(req.query.mountpoint, 8) : '';
             var createOk = (keyNodeId && keyMp) ? requestCreateRecoveryKey(keyNodeId, keyMp) : false;
+            logInfo('handleAdminReq createkey nodeid=' + (keyNodeId || '-') + ' mp=' + (keyMp || '-') + ' ok=' + createOk);
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.send(JSON.stringify({ ok: createOk, nodeid: keyNodeId, mountpoint: keyMp }));
             return;
@@ -600,172 +603,269 @@ module.exports.rescbitlocker = function (parent) {
     };
 
     obj.onDeviceRefreshEnd = function () {
-        if (typeof currentNode === 'undefined' || !currentNode) return;
-        var osDesc = (currentNode.osdesc || '').toLowerCase();
-        if (osDesc.indexOf('windows') === -1) return;
-        if (typeof pluginHandler === 'undefined' || !pluginHandler.registerPluginTab) return;
-
-        pluginHandler.registerPluginTab({
-            tabTitle: 'BitLocker',
-            tabId: 'pluginRescBitLocker',
-            show: true
-        });
-
-        var container = document.getElementById('pluginRescBitLocker');
-        if (!container) return;
-
-        container.innerHTML =
-            '<div style="padding:12px;font-family:Segoe UI,Arial,sans-serif;">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">' +
-            '<h3 style="margin:0;">Claves de BitLocker</h3>' +
-            '<div style="display:flex;gap:8px;">' +
-            '<button id="rblRefreshBtn" style="padding:6px 12px;cursor:pointer;">Actualizar</button>' +
-            '<button id="rblScanBtn" style="padding:6px 12px;cursor:pointer;">Escanear ahora</button>' +
-            '</div>' +
-            '</div>' +
-            '<div id="rblDeviceStatus" style="font-size:12px;color:#666;margin-bottom:8px;">Cargando claves guardadas...</div>' +
-            '<div id="rblDeviceTable"></div>' +
-            '</div>';
-
-        var refreshBtn = document.getElementById('rblRefreshBtn');
-        var scanBtn = document.getElementById('rblScanBtn');
-        var statusEl = document.getElementById('rblDeviceStatus');
-        var tableEl = document.getElementById('rblDeviceTable');
-        var targetNodeId = currentNode._id;
-        var baseUrl = 'pluginadmin.ashx?pin=rescbitlocker';
-
-        function esc(str) {
-            return String(str === null || str === undefined ? '' : str)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#39;');
+        var DBG = '[rescbitlocker v1.2.4]';
+        function dbgLog(msg, extra) {
+            try {
+                if (typeof console !== 'undefined' && console.log) {
+                    if (extra !== undefined) console.log(DBG, msg, extra);
+                    else console.log(DBG, msg);
+                }
+            } catch (ex) { }
+        }
+        function dbgErr(msg, err) {
+            try {
+                if (typeof console !== 'undefined' && console.error) {
+                    if (err !== undefined) console.error(DBG, msg, err);
+                    else console.error(DBG, msg);
+                }
+            } catch (ex) { }
+        }
+        function setStatus(msg, isError) {
+            var el = document.getElementById('rblDeviceStatus');
+            if (el) {
+                el.style.color = isError ? '#b91c1c' : '#666';
+                el.textContent = msg;
+            }
         }
 
-        function renderDeviceEntries(entries, diag) {
-            if (!entries || entries.length === 0) {
-                if (diag && diag.message) {
-                    statusEl.textContent = 'Sin claves registradas. Agente: ' + diag.message;
-                } else {
-                    statusEl.textContent = 'No hay claves registradas y el servidor aun no ha recibido respuesta del agente. Reinicia MeshCentral y reconecta el equipo.';
-                }
-                tableEl.innerHTML = '';
+        try {
+            if (typeof currentNode === 'undefined' || !currentNode) {
+                dbgLog('onDeviceRefreshEnd omitido: currentNode no disponible');
                 return;
             }
-            statusEl.textContent = entries.length + ' registro(s) encontrado(s).';
-            var html = '<table style="width:100%;border-collapse:collapse;font-size:13px;">' +
-                '<thead><tr style="background:#f0f2f5;text-align:left;">' +
-                '<th style="padding:8px;border:1px solid #ddd;">Unidad</th>' +
-                '<th style="padding:8px;border:1px solid #ddd;">Estado</th>' +
-                '<th style="padding:8px;border:1px solid #ddd;">ID de protector</th>' +
-                '<th style="padding:8px;border:1px solid #ddd;">Clave de recuperacion</th>' +
-                '<th style="padding:8px;border:1px solid #ddd;">Ultima vez</th>' +
-                '</tr></thead><tbody>';
-
-            for (var i = 0; i < entries.length; i++) {
-                var e = entries[i];
-                var keyCell = '';
-                if (e.recoveryPassword) {
-                    keyCell = esc(e.recoveryPassword);
-                } else {
-                    var isEnc = String(e.volumeStatus || '').toLowerCase().indexOf('encrypt') >= 0;
-                    keyCell = (isEnc ? '<strong>Cifrado sin clave de recuperacion</strong>' : 'Sin clave de recuperacion');
-                    if (e.online && /^[A-Za-z]:$/.test(e.mountPoint || '')) {
-                        keyCell += ' <button class="rblCreateKeyBtn" data-mp="' + esc(e.mountPoint) + '" style="margin-left:8px;padding:3px 8px;cursor:pointer;">Generar clave</button>';
-                    }
-                }
-                html += '<tr>' +
-                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.mountPoint) + (e.connected ? '' : ' <small>(desconectado)</small>') + '</td>' +
-                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.protectionStatus || '-') + (e.volumeStatus ? ' <small>(' + esc(e.volumeStatus) + ')</small>' : '') + '</td>' +
-                    '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + esc(e.protectorId || '-') + '</td>' +
-                    '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + keyCell + '</td>' +
-                    '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.lastSeen ? new Date(e.lastSeen).toLocaleString() : '-') + '</td>' +
-                    '</tr>';
+            var osDesc = (currentNode.osdesc || '').toLowerCase();
+            if (osDesc.indexOf('windows') === -1) {
+                dbgLog('onDeviceRefreshEnd omitido: equipo no Windows', currentNode.osdesc);
+                return;
             }
-            html += '</tbody></table>';
-            tableEl.innerHTML = html;
+            if (typeof pluginHandler === 'undefined' || !pluginHandler.registerPluginTab) {
+                dbgErr('pluginHandler.registerPluginTab no disponible');
+                return;
+            }
 
-            var createBtns = tableEl.querySelectorAll('.rblCreateKeyBtn');
-            for (var b = 0; b < createBtns.length; b++) {
-                createBtns[b].onclick = function () {
-                    var mp = this.getAttribute('data-mp');
-                    if (!confirm('¿Generar una nueva clave de recuperacion de BitLocker en ' + mp + '?')) return;
-                    statusEl.textContent = 'Solicitando creacion de clave en ' + mp + '...';
-                    var url = baseUrl + '&action=createkey&nodeid=' + encodeURIComponent(targetNodeId) + '&mountpoint=' + encodeURIComponent(mp);
-                    fetch(url, { credentials: 'same-origin' })
-                        .then(function (res) { return res.json(); })
-                        .then(function (data) {
-                            if (data && data.ok) {
-                                statusEl.textContent = 'Creacion de clave solicitada en ' + mp + '. Actualizando en unos segundos...';
-                                setTimeout(loadDeviceKeys, 6000);
-                            } else {
-                                statusEl.textContent = 'No se pudo solicitar la creacion de la clave (equipo offline o unidad invalida).';
+            pluginHandler.registerPluginTab({
+                tabTitle: 'BitLocker',
+                tabId: 'pluginRescBitLocker',
+                show: true
+            });
+
+            var container = document.getElementById('pluginRescBitLocker');
+            if (!container) {
+                dbgErr('No se encontro el contenedor #pluginRescBitLocker tras registerPluginTab');
+                return;
+            }
+
+            container.innerHTML =
+                '<div style="padding:12px;font-family:Segoe UI,Arial,sans-serif;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">' +
+                '<h3 style="margin:0;">Claves de BitLocker <small style="font-weight:normal;color:#888;font-size:11px;">v1.2.4</small></h3>' +
+                '<div style="display:flex;gap:8px;">' +
+                '<button id="rblRefreshBtn" style="padding:6px 12px;cursor:pointer;">Actualizar</button>' +
+                '<button id="rblScanBtn" style="padding:6px 12px;cursor:pointer;">Escanear ahora</button>' +
+                '</div>' +
+                '</div>' +
+                '<div id="rblDeviceStatus" style="font-size:12px;color:#666;margin-bottom:8px;">Cargando claves guardadas... (v1.2.4)</div>' +
+                '<div id="rblDeviceTable"></div>' +
+                '</div>';
+
+            var refreshBtn = document.getElementById('rblRefreshBtn');
+            var scanBtn = document.getElementById('rblScanBtn');
+            var tableEl = document.getElementById('rblDeviceTable');
+            var targetNodeId = currentNode._id;
+            var baseUrl = 'pluginadmin.ashx?pin=rescbitlocker';
+
+            dbgLog('Inicializando pestana BitLocker para nodeId=' + targetNodeId + ', path=' + window.location.pathname);
+
+            if (!targetNodeId) {
+                dbgErr('currentNode._id esta vacio o indefinido', currentNode);
+                setStatus('Error: no se pudo obtener el ID del equipo (currentNode._id vacio).', true);
+                return;
+            }
+
+            if (typeof fetch !== 'function') {
+                dbgErr('El navegador no soporta fetch()');
+                setStatus('Error: fetch() no esta disponible en este navegador.', true);
+                return;
+            }
+
+            function esc(str) {
+                return String(str === null || str === undefined ? '' : str)
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
+
+            function fetchJsonWithTimeout(url, label, timeoutMs) {
+                var ms = timeoutMs || 10000;
+                var settled = false;
+                var controller = (typeof AbortController === 'function') ? new AbortController() : null;
+
+                return new Promise(function (resolve, reject) {
+                    var timer = setTimeout(function () {
+                        if (settled) return;
+                        settled = true;
+                        if (controller) {
+                            try { controller.abort(); } catch (ex) { }
+                        }
+                        reject(new Error('Tiempo de espera agotado (' + (ms / 1000) + 's) en ' + label + '. URL: ' + url));
+                    }, ms);
+
+                    var opts = { credentials: 'same-origin' };
+                    if (controller) opts.signal = controller.signal;
+
+                    dbgLog('Iniciando fetch (' + label + '): ' + url);
+                    fetch(url, opts)
+                        .then(function (res) {
+                            dbgLog('Respuesta HTTP (' + label + '): status=' + res.status + ' ok=' + res.ok + ' content-type=' + (res.headers ? res.headers.get('content-type') : '?'));
+                            if (res.status === 403) {
+                                throw new Error('Acceso denegado (HTTP 403). Se requieren permisos de administrador.');
+                            }
+                            if (!res.ok) {
+                                throw new Error('Error HTTP ' + res.status + ' en ' + label + '.');
+                            }
+                            return res.text();
+                        })
+                        .then(function (rawText) {
+                            if (settled) return;
+                            clearTimeout(timer);
+                            settled = true;
+                            try {
+                                resolve(JSON.parse(rawText));
+                            } catch (parseErr) {
+                                dbgErr('Respuesta no JSON en ' + label + ':', rawText.slice(0, 300));
+                                reject(new Error('La respuesta del servidor no es JSON valido (' + label + '): ' + rawText.slice(0, 120)));
                             }
                         })
-                        .catch(function () {
-                            statusEl.textContent = 'Error al solicitar la creacion de la clave.';
+                        .catch(function (err) {
+                            if (settled) return;
+                            clearTimeout(timer);
+                            settled = true;
+                            reject(err);
+                        });
+                });
+            }
+
+            function renderDeviceEntries(entries, diag) {
+                var targetTable = document.getElementById('rblDeviceTable') || tableEl;
+                if (!entries || entries.length === 0) {
+                    if (diag && diag.message) {
+                        setStatus('Sin claves registradas. Agente: ' + diag.message, false);
+                    } else {
+                        setStatus('No hay claves registradas y el servidor aun no ha recibido respuesta del agente. Reinicia MeshCentral y reconecta el equipo.', false);
+                    }
+                    if (targetTable) targetTable.innerHTML = '';
+                    return;
+                }
+                setStatus(entries.length + ' registro(s) encontrado(s).', false);
+                var html = '<table style="width:100%;border-collapse:collapse;font-size:13px;">' +
+                    '<thead><tr style="background:#f0f2f5;text-align:left;">' +
+                    '<th style="padding:8px;border:1px solid #ddd;">Unidad</th>' +
+                    '<th style="padding:8px;border:1px solid #ddd;">Estado</th>' +
+                    '<th style="padding:8px;border:1px solid #ddd;">ID de protector</th>' +
+                    '<th style="padding:8px;border:1px solid #ddd;">Clave de recuperacion</th>' +
+                    '<th style="padding:8px;border:1px solid #ddd;">Ultima vez</th>' +
+                    '</tr></thead><tbody>';
+
+                for (var i = 0; i < entries.length; i++) {
+                    var e = entries[i];
+                    var keyCell = '';
+                    if (e.recoveryPassword) {
+                        keyCell = esc(e.recoveryPassword);
+                    } else {
+                        var isEnc = String(e.volumeStatus || '').toLowerCase().indexOf('encrypt') >= 0;
+                        keyCell = (isEnc ? '<strong>Cifrado sin clave de recuperacion</strong>' : 'Sin clave de recuperacion');
+                        if (e.online && /^[A-Za-z]:$/.test(e.mountPoint || '')) {
+                            keyCell += ' <button class="rblCreateKeyBtn" data-mp="' + esc(e.mountPoint) + '" style="margin-left:8px;padding:3px 8px;cursor:pointer;">Generar clave</button>';
+                        }
+                    }
+                    html += '<tr>' +
+                        '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.mountPoint) + (e.connected ? '' : ' <small>(desconectado)</small>') + '</td>' +
+                        '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.protectionStatus || '-') + (e.volumeStatus ? ' <small>(' + esc(e.volumeStatus) + ')</small>' : '') + '</td>' +
+                        '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + esc(e.protectorId || '-') + '</td>' +
+                        '<td style="padding:8px;border:1px solid #ddd;font-family:monospace;">' + keyCell + '</td>' +
+                        '<td style="padding:8px;border:1px solid #ddd;">' + esc(e.lastSeen ? new Date(e.lastSeen).toLocaleString() : '-') + '</td>' +
+                        '</tr>';
+                }
+                html += '</tbody></table>';
+                if (targetTable) targetTable.innerHTML = html;
+
+                var createBtns = targetTable ? targetTable.querySelectorAll('.rblCreateKeyBtn') : [];
+                for (var b = 0; b < createBtns.length; b++) {
+                    createBtns[b].onclick = function () {
+                        var mp = this.getAttribute('data-mp');
+                        if (!confirm('¿Generar una nueva clave de recuperacion de BitLocker en ' + mp + '?')) return;
+                        setStatus('Solicitando creacion de clave en ' + mp + '...', false);
+                        var url = baseUrl + '&action=createkey&nodeid=' + encodeURIComponent(targetNodeId) + '&mountpoint=' + encodeURIComponent(mp);
+                        fetchJsonWithTimeout(url, 'createkey', 10000)
+                            .then(function (data) {
+                                if (data && data.ok) {
+                                    setStatus('Creacion de clave solicitada en ' + mp + '. Actualizando en unos segundos...', false);
+                                    setTimeout(loadDeviceKeys, 6000);
+                                } else {
+                                    setStatus('No se pudo solicitar la creacion de la clave (equipo offline o unidad invalida).', true);
+                                }
+                            })
+                            .catch(function (err) {
+                                dbgErr('Error en createkey:', err);
+                                setStatus('Error al solicitar la creacion de la clave: ' + (err && err.message ? err.message : String(err)), true);
+                            });
+                    };
+                }
+            }
+
+            function loadDeviceKeys() {
+                var url = baseUrl + '&action=list&nodeid=' + encodeURIComponent(targetNodeId);
+                setStatus('Consultando claves en ' + url + ' ...', false);
+                fetchJsonWithTimeout(url, 'list', 10000)
+                    .then(function (data) {
+                        dbgLog('Datos recibidos de list:', data);
+                        renderDeviceEntries((data && Array.isArray(data.entries)) ? data.entries : [], data ? data.diag : null);
+                    })
+                    .catch(function (err) {
+                        dbgErr('Error en loadDeviceKeys:', err);
+                        setStatus('Error al cargar las claves: ' + (err && err.message ? err.message : String(err)), true);
+                    });
+            }
+
+            if (refreshBtn) {
+                refreshBtn.onclick = function () {
+                    loadDeviceKeys();
+                };
+            }
+
+            if (scanBtn) {
+                scanBtn.onclick = function () {
+                    setStatus('Solicitando escaneo al equipo...', false);
+                    var url = baseUrl + '&action=scan&nodeid=' + encodeURIComponent(targetNodeId);
+                    fetchJsonWithTimeout(url, 'scan', 10000)
+                        .then(function (data) {
+                            dbgLog('Respuesta de scan:', data);
+                            if (data && data.ok) {
+                                setStatus('Escaneo solicitado. Actualizando resultados en unos segundos...', false);
+                                setTimeout(loadDeviceKeys, 5000);
+                            } else {
+                                setStatus('No se pudo contactar con el equipo (offline o agente no conectado).', true);
+                            }
+                        })
+                        .catch(function (err) {
+                            dbgErr('Error en scan:', err);
+                            setStatus('Error al solicitar el escaneo: ' + (err && err.message ? err.message : String(err)), true);
                         });
                 };
             }
-        }
 
-        function loadDeviceKeys() {
-            var url = baseUrl + '&action=list&nodeid=' + encodeURIComponent(targetNodeId);
-            fetch(url, { credentials: 'same-origin' })
-                .then(function (res) {
-                    if (res.status === 403) {
-                        throw new Error('Acceso denegado. Se requieren permisos de administrador.');
-                    }
-                    if (!res.ok) {
-                        throw new Error('Error HTTP ' + res.status + ' al cargar las claves.');
-                    }
-                    return res.json();
-                })
-                .then(function (data) {
-                    renderDeviceEntries((data && Array.isArray(data.entries)) ? data.entries : [], data ? data.diag : null);
-                })
-                .catch(function (err) {
-                    statusEl.textContent = err && err.message ? err.message : 'Error al cargar las claves guardadas.';
-                });
+            loadDeviceKeys();
+        } catch (fatalEx) {
+            dbgErr('Excepcion fatal en onDeviceRefreshEnd:', fatalEx);
+            var errMsg = DBG + ' Error JS: ' + (fatalEx && fatalEx.message ? fatalEx.message : String(fatalEx));
+            var errEl = document.getElementById('rblDeviceStatus') || document.getElementById('pluginRescBitLocker');
+            if (errEl) {
+                errEl.style.color = '#b91c1c';
+                errEl.textContent = errMsg;
+            }
         }
-
-        if (refreshBtn) {
-            refreshBtn.onclick = function () {
-                statusEl.textContent = 'Actualizando claves guardadas...';
-                loadDeviceKeys();
-            };
-        }
-
-        if (scanBtn) {
-            scanBtn.onclick = function () {
-                statusEl.textContent = 'Solicitando escaneo al equipo...';
-                var url = baseUrl + '&action=scan&nodeid=' + encodeURIComponent(targetNodeId);
-                fetch(url, { credentials: 'same-origin' })
-                    .then(function (res) {
-                        if (res.status === 403) {
-                            throw new Error('Acceso denegado. Se requieren permisos de administrador.');
-                        }
-                        if (!res.ok) {
-                            throw new Error('Error HTTP ' + res.status + ' al solicitar el escaneo.');
-                        }
-                        return res.json();
-                    })
-                    .then(function (data) {
-                        if (data && data.ok) {
-                            statusEl.textContent = 'Escaneo solicitado. Actualizando resultados en unos segundos...';
-                            setTimeout(loadDeviceKeys, 5000);
-                        } else {
-                            statusEl.textContent = 'No se pudo contactar con el equipo (offline o agente no conectado).';
-                        }
-                    })
-                    .catch(function (err) {
-                        statusEl.textContent = err && err.message ? err.message : 'Error al solicitar el escaneo.';
-                    });
-            };
-        }
-
-        loadDeviceKeys();
     };
 
     // Cargar datos si el plugin se recarga en caliente
